@@ -93,8 +93,10 @@ kind_node_kubectl_stdin() {
 }
 
 # Кластер существует, запущен, и это именно нода kind с этим именем.
+# Если что-то не так, сообщение говорит, какой из случаев произошёл: кластера нет в VM,
+# нода есть, но остановлена, или у кластера есть ноды, но нет ноды с ожидаемым именем.
 kind_check_cluster() {
-    local running label networks
+    local state label networks
 
     case "$KIND_CLUSTER" in
         ''|*[!a-z0-9-]*)
@@ -102,12 +104,17 @@ kind_check_cluster() {
             ;;
     esac
 
-    running="$(dkr inspect -f '{{.State.Running}}' "$KIND_NODE" 2>/dev/null || true)"
-    if [ "$running" != "true" ]; then
-        die "kind cluster '$KIND_CLUSTER' is not running in the agentcell VM." \
-            "Create it:" \
-            "  DOCKER_CONTEXT=$DOCKER_CONTEXT_NAME kind create cluster --name $KIND_CLUSTER --kubeconfig $CONFIG_DIR/kind-$KIND_CLUSTER.kubeconfig" \
-            "If it exists but is stopped:" \
+    # Состояние контейнера ноды: running, exited, created и т.д. Пусто — контейнера нет.
+    state="$(dkr inspect -f '{{.State.Status}}' "$KIND_NODE" 2>/dev/null || true)"
+
+    # Контейнера нет: функция сама выясняет причину и завершает работу.
+    if [ -z "$state" ]; then
+        kind_explain_missing_node
+    fi
+
+    if [ "$state" != "running" ]; then
+        die "kind cluster '$KIND_CLUSTER' is in the agentcell VM, but its node is not running (state: $state)." \
+            "Start it:" \
             "  docker --context $DOCKER_CONTEXT_NAME start $KIND_NODE"
     fi
 
@@ -118,6 +125,34 @@ kind_check_cluster() {
     networks="$(dkr inspect -f '{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{end}}' "$KIND_NODE")"
     KIND_NETWORK="${networks%% *}"
     [ -n "$KIND_NETWORK" ] || die "Could not find the docker network of '$KIND_NODE'."
+}
+
+# Контейнера ноды нет. Выясняем, почему, и завершаем работу с понятным сообщением.
+# Ноды kind помечены меткой io.x-k8s.kind.cluster=<имя кластера>, по ней и ищем.
+kind_explain_missing_node() {
+    local cluster_nodes all_clusters
+
+    # У кластера есть ноды, но ни одна не называется <кластер>-control-plane.
+    cluster_nodes="$(dkr ps -a --filter "label=io.x-k8s.kind.cluster=$KIND_CLUSTER" \
+        --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')"
+    cluster_nodes="${cluster_nodes% }"   # убираем пробел в конце списка
+    if [ -n "$cluster_nodes" ]; then
+        die "kind cluster '$KIND_CLUSTER' has nodes in the agentcell VM ($cluster_nodes), but none is named '$KIND_NODE'." \
+            "The plugin works only with the node that kind names '<cluster>-control-plane'."
+    fi
+
+    # Кластера в VM нет совсем. Показываем, какие кластеры там есть.
+    all_clusters="$(dkr ps -a --filter "label=io.x-k8s.kind.cluster" \
+        --format '{{.Label "io.x-k8s.kind.cluster"}}' 2>/dev/null | sort -u | tr '\n' ' ')"
+    all_clusters="${all_clusters% }"
+    if [ -z "$all_clusters" ]; then
+        all_clusters="none"
+    fi
+    die "kind cluster '$KIND_CLUSTER' is not in the agentcell VM. Clusters in the VM: $all_clusters" \
+        "Create it:" \
+        "  DOCKER_CONTEXT=$DOCKER_CONTEXT_NAME kind create cluster --name $KIND_CLUSTER --kubeconfig $CONFIG_DIR/kind-$KIND_CLUSTER.kubeconfig" \
+        "If you created it and it is not listed, it went to another Docker. Check that DOCKER_HOST" \
+        "is not set (it overrides DOCKER_CONTEXT): unset DOCKER_HOST, then create it again."
 }
 
 # Ждём, пока кластер будет готов принимать права. Сразу после `kind create cluster` или

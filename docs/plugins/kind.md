@@ -31,9 +31,12 @@ KUBECTL_VERSION=v1.xx.y ./scripts/install.sh --with kind
 
 ## Как пользоваться
 
-**1. Создать кластер** в VM agentcell (один раз; переживает остановку VM):
+**1. Создать кластер** в VM agentcell (один раз; переживает остановку VM). VM должна быть
+запущена: kind сам её не поднимает и при остановленной VM падает с непонятной ошибкой.
+`agentcell --vm-apply` запускает остановленную VM, ничего не меняя в ней.
 
 ```bash
+agentcell --vm-apply
 DOCKER_CONTEXT=colima-agentcell kind create cluster --name lab \
   --kubeconfig ~/.config/agentcell/kind-lab.kubeconfig
 ```
@@ -148,7 +151,9 @@ DOCKER_CONTEXT=colima-agentcell kind delete cluster --name lab \
 
 | Сообщение или симптом | Что делать |
 |---|---|
-| `kind cluster '...' is not running` | Создайте кластер или запустите его ноду: команды есть в сообщении. |
+| `kind cluster '...' is not in the agentcell VM` | Кластера в VM нет; в сообщении список кластеров, которые там есть. Создайте его командой из сообщения. Если создавали, но его нет в списке, он ушёл в другой Docker: проверьте, что не задан `DOCKER_HOST` (он сильнее `DOCKER_CONTEXT`). |
+| `... its node is not running (state: ...)` | Кластер в VM есть, но нода остановлена (например, `docker stop`). Запустите её командой из сообщения. После перезапуска VM ноды поднимаются сами. |
+| `... has nodes in the agentcell VM (...), but none is named '...-control-plane'` | Плагин работает только с нодой, которую kind называет `<кластер>-control-plane`. |
 | `The image ... was built without kubectl` | Пересоберите образ с плагином: `./scripts/install.sh --with kind`. |
 | `KIND_TOKEN_TTL must look like 8h or 90m` | Исправьте значение в `~/.config/agentcell/plugins/kind/config`. |
 | `Unknown setting` / `Bad line` в файле настроек | В `config` допустим только ключ `KIND_TOKEN_TTL`, формат `КЛЮЧ=значение`. |
