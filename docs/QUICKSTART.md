@@ -2,71 +2,59 @@
 
 ## 1. Требования
 
-- macOS 13+ или Linux с Docker (рассчитано на Debian 13). Linux в версии v0.2.0 не
-  проверялся (проверка запланирована), основная платформа — macOS.
-- Доступ в интернет: при сборке образа (npm) и во время работы Claude.
+- macOS 13+ на Apple Silicon (Intel не проверялся) или Linux с Docker (проверено на
+  Ubuntu 26.04 arm64). На Linux нет собственной VM, защита слабее: см. [SECURITY.md](SECURITY.md).
+- macOS: Homebrew и `brew install colima docker` (для плагина kind ещё `brew install kind`).
+  Запускать `colima start` не нужно: у agentcell своя VM, её создаст установка.
+- Ubuntu/Debian: `sudo apt install docker.io` и ваш пользователь в группе `docker`
+  (`sudo usermod -aG docker $USER`, затем выйти из системы и войти снова). Пакет
+  `docker-buildx` по желанию: без него сборка идёт старым сборщиком с предупреждением
+  `DEPRECATED`, но работает.
+- Память под VM agentcell (по умолчанию 6 ГиБ) и 10–20 ГБ свободного диска.
 - Аккаунт Claude с подпиской Pro/Max **или** API-ключ из Anthropic Console.
-- macOS: свободная память под VM agentcell (по умолчанию 6 ГиБ).
 
-## 2. Docker
+sudo не нужен ни на одном шаге; под root скрипты не запускаются.
 
-**macOS:**
-```bash
-brew install colima docker
-```
+## 2. Установка и обновление
 
-Запускать `colima start` не нужно: у agentcell своя VM, её создаст установка.
-
-**Debian 13:**
-```bash
-sudo apt update && sudo apt install -y docker.io
-sudo usermod -aG docker "$USER"   # затем выйдите из системы и войдите снова
-```
-
-Проверка (Linux):
-```bash
-docker info >/dev/null 2>&1 && echo "Docker is running"
-```
-
-## 3. Установка
-
-### macOS
-
-Из корня репозитория:
+Из папки репозитория:
 
 ```bash
 ./scripts/install.sh
 ```
 
-Первый запуск создаёт конфиг `~/.config/agentcell/config` и останавливается. Впишите в
-него папки, где лежат ваши проекты, — по строке на папку:
+Скрипт сначала проверяет окружение и, если что-то не так, перечисляет все проблемы разом,
+ничего не меняя. Только проверка: `./scripts/install.sh --check`. Проверяется:
 
-```
-PROJECT_DIR=~/src
-PROJECT_DIR=~/Documents/infra
-```
+- macOS 13+, установлены Colima и Docker CLI;
+- `docker` — это Docker CLI, а не обёртка podman (с ней не работает `--context`);
+- в `~/.docker/config.json` нет `credsStore`, для которого не установлена программа (частый
+  след удалённого Docker Desktop: из-за него docker не скачивает образы);
+- предупреждения: старая Colima, заданный `DOCKER_HOST`, мало памяти или диска. Другие VM и
+  Docker на Маке (Colima `default`, podman, Docker Desktop) agentcell не мешают: он лишь
+  сообщит, что они тоже занимают память.
 
-Только эти папки (и хранилище agentcell) увидит VM agentcell, и только внутри них можно
-запускать `agentcell`. Домашнюю папку целиком указать нельзя. Затем снова:
+**Первая установка на macOS** спрашивает папки, где лежат ваши проекты, и память VM, затем
+создаёт конфиг `~/.config/agentcell/config` (то же, если конфиг есть, но папок в нём нет). Только эти папки (и хранилище agentcell) видит VM,
+и только внутри них можно запускать `agentcell`. Обычно хватает одной папки со всеми
+проектами. Без вопросов: `./scripts/install.sh --project-dir ~/src --vm-memory 4` (флаг
+`--project-dir` можно повторять). Дальше скрипт создаёт VM Colima `agentcell` (первый раз
+несколько минут), собирает в ней образ и ставит команду `~/bin/agentcell`. Ваш текущий
+docker-контекст не меняется. При первой сборке macOS может спросить пароль, чтобы
+`docker-credential-osxkeychain` прочитал связку ключей: это docker, выберите «Разрешать всегда».
 
-```bash
-./scripts/install.sh
-```
+**Обновление с любой версии** — та же команда. Вход в аккаунт и настройки сохраняются.
 
-Скрипт создаст VM Colima `agentcell` (первый раз несколько минут: скачивается образ VM), соберёт
-в ней образ и скопирует
-команду в `~/bin/agentcell`. Ваш текущий docker-контекст не меняется: обычный `docker`
-в терминале работает как раньше, а образ agentcell виден только так:
-`docker --context colima-agentcell images`.
+- С v0.2.x: образ пересобирается с последним Claude Code (конкретная версия:
+  `CLAUDE_CODE_VERSION=x.y.z ./scripts/install.sh`); VM не перезапускается, если конфиг не
+  менялся.
+- С v0.1.0: скрипт спросит папки проектов (раньше конфига не было) и предложит удалить
+  старый образ из Colima `default`, если она запущена (иначе подскажет команду). Главное отличие v0.2: `agentcell` запускается только
+  внутри папок из конфига, из других мест будет отказ с готовой строкой для конфига.
 
-### Linux
-
-```bash
-./scripts/install.sh
-```
-
-Скрипт собирает образ `agentcell` и копирует команду в `~/bin/agentcell`. Конфиг на Linux
-не нужен.
+На Linux конфиг не нужен: скрипт собирает образ и ставит команду. Если `~/bin` не было, на
+Ubuntu он попадёт в `PATH` при следующем входе в систему (до этого — полный путь
+`~/bin/agentcell` или строка из подсказки установщика).
 
 ### Плагины (необязательно)
 
@@ -92,7 +80,7 @@ echo 'export PATH="$HOME/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 
 Команду можно положить в другое место: `BIN_DIR=/путь ./scripts/install.sh`.
 
-## 4. Первый запуск и вход
+## 3. Первый запуск и вход
 
 ```bash
 cd ~/путь/к/проекту
@@ -111,7 +99,7 @@ export ANTHROPIC_API_KEY=sk-ant-...
 agentcell
 ```
 
-## 5. Повседневное использование
+## 4. Повседневное использование
 
 ```bash
 agentcell                                           # интерактивная сессия в текущей папке
@@ -188,9 +176,9 @@ agentcell --dangerously-skip-permissions -p "задача"   # из скрипт
 пути как обычные строки, поэтому `~/src` и `~/src2` она уже считает пересекающимися:
 перечислите внешнюю папку или переименуйте одну из них.
 
-## 6. Плагины
+## 5. Плагины
 
-Плагин ставится при установке (раздел 3) и включается в сессии своими переменными
+Плагин ставится при установке (раздел 2) и включается в сессии своими переменными
 окружения; без них он ничего не делает. Подробности и правила: [PLUGINS.md](PLUGINS.md).
 
 | Плагин | Что даёт | Документ |
@@ -200,65 +188,25 @@ agentcell --dangerously-skip-permissions -p "задача"   # из скрипт
 Настройки плагина лежат в `~/.config/agentcell/plugins/<имя>/config`. Повторная установка их
 не перезаписывает, `--without` удаляет вместе с плагином.
 
-## 7. Обновление Claude Code
-
-Claude Code установлен внутри образа, поэтому обновляется только пересборкой образа:
-
-```bash
-./scripts/install.sh                              # последняя версия (плагины остаются)
-CLAUDE_CODE_VERSION=x.y.z ./scripts/install.sh    # конкретная версия
-```
-
-Образ собирается с тем, что нужно установленным плагинам, поэтому повторная установка не
-теряет их инструменты.
-
-На macOS VM при этом не перезапускается, если конфиг не менялся.
-
-## 8. Переход с v0.1.0
-
-### macOS
-
-Раньше agentcell работал в вашей Colima `default`. Теперь у него своя VM:
-
-1. Обновите репозиторий: `git pull` (или `git checkout main && git pull`).
-2. Запустите `./scripts/install.sh`. Он создаст конфиг `~/.config/agentcell/config` и
-   остановится: так и задумано.
-3. Впишите в конфиг папки с вашими проектами, по строке на папку (например
-   `PROJECT_DIR=~/src`), и снова запустите `./scripts/install.sh`. Создастся VM `agentcell`,
-   в ней соберётся образ, а команда `~/bin/agentcell` заменится новой.
-4. Всё остальное остаётся прежним: хранилище (вход в аккаунт, настройки) то же, входить заново
-   не нужно; команда та же, `agentcell`.
-
-Важно: теперь запускать `agentcell` можно только внутри папок из `PROJECT_DIR`. Из других
-мест будет отказ с готовой строкой для конфига.
-
-Colima `default` agentcell не использует и не меняет: она продолжает работать для других
-задач (например, `docker compose`). `agentcell --vm-status` покажет её для сведения.
-Если она вам больше не нужна: `colima stop`, а удалить совсем — `colima delete`; перед
-удалением проверьте, что там нет нужного: `docker --context colima ps -a`.
-
-Старый образ из `default` можно удалить: `docker --context colima rmi agentcell`.
-
-### Linux
-
-Конфиг не нужен: `git pull`, затем `./scripts/install.sh`. Linux в версии v0.2.0 не
-проверялся (см. раздел 1).
-
-## 9. Частые проблемы
+## 6. Частые проблемы
 
 | Сообщение или симптом | Что делать |
 |---|---|
 | `Docker is not available` (Linux) | `sudo systemctl start docker` и проверьте, что вы в группе `docker`. |
-| `Colima is not installed` | `brew install colima docker`. |
-| `Config not found` / `No PROJECT_DIR` | Запустите `./scripts/install.sh` и впишите `PROJECT_DIR` в конфиг. |
+| `Colima is not installed` / `Docker CLI is not installed` | `brew install colima docker`. |
+| `The 'docker' command is not Docker CLI` | `docker` в `PATH` — обёртка podman. Установите `brew install docker` и сделайте так, чтобы `/opt/homebrew/bin` шёл в `PATH` раньше обёртки. |
+| `... uses "credsStore": "...", but docker-credential-... is not installed` | Уберите строку `credsStore` из `~/.docker/config.json` (обычно осталась от Docker Desktop) или поставьте нужную программу. |
+| `Do not run this script as root or with sudo` | Запустите скрипт от своего пользователя, без `sudo`. |
+| `Config not found` / `No PROJECT_DIR` | Запустите `./scripts/install.sh` в терминале: он спросит папки проектов (или передайте `--project-dir <папка>`). |
 | `The agentcell VM does not exist` | Запустите `./scripts/install.sh`. |
 | `Folders '...' overlap` | Папки из `PROJECT_DIR` (или хранилище) пересекаются, в том числе как начало пути: `~/src` и `~/src2`. Оставьте одну папку или переименуйте. |
 | `The config was changed after the VM was set up` | `agentcell --vm-apply`. |
 | `Folder '...' is not inside any PROJECT_DIR` | Допишите папку в конфиг и выполните `agentcell --vm-apply`. |
-| `The agentcell VM can see your home folder` | VM настроена не тем способом. `colima delete --profile agentcell`, затем `./scripts/install.sh`. |
+| `The agentcell VM can see your home folder` | VM настроена не тем способом. Пересоздайте её: `colima delete --profile agentcell`, затем `./scripts/install.sh` (конфиг, плагины и вход сохранятся). |
 | `agentcell sessions are running in the VM` | Завершите сессии agentcell и повторите команду. |
 | `Image 'agentcell' not found` | Выполните `./scripts/install.sh`. |
-| `DeadlineExceeded` при сборке образа | Первое обращение новой VM к Docker Hub бывает медленным. Повторите `./scripts/install.sh` (или заранее `docker --context colima-agentcell pull node:24`). |
+| `DeadlineExceeded` при сборке образа | Так падала сборка в v0.2.0–v0.2.1, пока macOS ждала ответа в окне доступа docker к связке ключей. Установщик v0.2.2 сначала скачивает базовый образ отдельно и с повторами; если ошибка всё же есть, повторите `./scripts/install.sh`. |
+| macOS просит пароль для `docker-credential-osxkeychain` | Это docker просит доступ к связке ключей (там он хранит данные входа в реестры), а не agentcell. Нажмите «Разрешать всегда». |
 | `Could not block container access to your Mac` | Не удалось поставить правило межсетевого экрана в VM. Поставьте `BLOCK_HOST_ACCESS=0` в конфиге и выполните `agentcell --vm-apply`; если нужна опция, сообщите об ошибке. |
 | `Another agentcell is starting the VM, waiting for it...` | Это нормально: два запуска одновременно, второй ждёт, пока первый поднимет VM. |
 | `Waited 5 minutes for another agentcell` | Замок `~/.config/agentcell/vm.lock` остался от аварийно завершённого запуска. Если других запусков нет, удалите его: `rmdir ~/.config/agentcell/vm.lock`. |
@@ -278,20 +226,13 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts   # только PROJ
 Команда `ls /Users/$USER` внутри VM тоже уместна, но после удаления папки из конфига там может
 остаться пустой каталог с её именем: он не смонтирован и ничего не содержит.
 
-## 10. Удаление
-
-**macOS:**
+## 7. Удаление
 
 ```bash
-rm ~/bin/agentcell
-colima delete --profile agentcell --data   # VM, образ, кластеры плагинов и диск данных (около 6 ГБ)
-rm -rf ~/.config/agentcell          # конфиг и хранилище (вход в аккаунт)
+./scripts/uninstall.sh                 # всё, включая вход в аккаунт
+./scripts/uninstall.sh --keep-state    # всё, кроме хранилища (для переустановки)
+./scripts/uninstall.sh --plugin kind   # только плагин kind
 ```
 
-**Linux:**
-
-```bash
-rm ~/bin/agentcell
-docker rmi agentcell
-rm -rf ~/.config/agentcell
-```
+Скрипт работает для любой версии, показывает, что удалит, и ждёт подтверждения. Что он
+удаляет и чего не трогает: [UNINSTALL.md](UNINSTALL.md).

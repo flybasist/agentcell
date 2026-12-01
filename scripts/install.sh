@@ -1,35 +1,66 @@
 #!/usr/bin/env bash
-# Установка и обновление agentcell:
-#   1. выбранные плагины копируются в ~/.config/agentcell/plugins/<имя>/;
-#   2. только macOS: создаётся шаблон конфига и собственная VM Colima (профиль agentcell);
-#   3. собирается Docker-образ (внутри Claude Code и то, что нужно установленным плагинам);
-#   4. скрипт scripts/agentcell копируется в папку BIN_DIR.
-# Повторный запуск обновляет Claude Code и код плагинов. VM при этом не перезапускается,
-# если конфиг не менялся.
+# Установка и обновление agentcell одной командой: с нуля, с любой прошлой версии
+# (v0.1.0, v0.2.x) и повторно для обновления Claude Code.
+#
+# Что делает по шагам:
+#   1. проверяет окружение (macOS, Colima, Docker CLI и то, что им может мешать);
+#   2. только macOS: если в конфиге ещё нет папок проектов, спрашивает их и создаёт конфиг;
+#   3. ставит или убирает выбранные плагины (~/.config/agentcell/plugins/<имя>/); только
+#      macOS: создаёт или запускает собственную VM Colima (профиль agentcell);
+#   4. собирает Docker-образ (внутри Claude Code и то, что нужно установленным плагинам);
+#   5. копирует команду agentcell в BIN_DIR и записывает, что и куда поставлено
+#      (~/.config/agentcell/install-record, его читает scripts/uninstall.sh);
+#   6. только macOS: находит образ agentcell от v0.1.0 в других docker-контекстах и
+#      предлагает его удалить.
+# Вход в аккаунт и настройки (хранилище) при обновлении не трогаются.
 #
 # Использование:
-#   ./scripts/install.sh                  ядро и уже установленные плагины
-#   ./scripts/install.sh --with kind      ядро и плагин kind (флаг можно повторять)
-#   ./scripts/install.sh --without kind   убрать плагин kind вместе с его настройками
+#   ./scripts/install.sh                        установить или обновить
+#   ./scripts/install.sh --with kind            то же и поставить плагин kind (флаг можно повторять)
+#   ./scripts/install.sh --without kind         убрать плагин kind вместе с его настройками
+#   ./scripts/install.sh --check                только проверить окружение, ничего не меняя
+#   ./scripts/install.sh --project-dir ~/src    папка проектов без вопросов (можно повторять;
+#                                               действует, только если в конфиге ещё нет папок)
+#   ./scripts/install.sh --vm-memory 4          память VM в ГиБ без вопросов (то же условие)
 # Список плагинов и правила: docs/PLUGINS.md.
 #
 # Настройки через переменные окружения:
 #   CLAUDE_CODE_VERSION  закрепить версию Claude Code (по умолчанию latest)
 #   KUBECTL_VERSION      другая версия kubectl, если он нужен плагину (по умолчанию — из Dockerfile)
-#   BIN_DIR              куда положить команду agentcell (по умолчанию ~/bin)
+#   BIN_DIR              куда положить команду agentcell (по умолчанию — туда же, куда в прошлый
+#                        раз по записи установщика, а при первой установке ~/bin)
 #   AGENTCELL_IMAGE      имя Docker-образа (по умолчанию agentcell)
+#   AGENTCELL_STATE      папка хранилища (по умолчанию ~/.config/agentcell/state). Её читает сам
+#                        agentcell при каждом запуске; установщик лишь записывает её в
+#                        install-record, поэтому задавайте её постоянно (в ~/.zshrc), а не
+#                        только на время установки.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LAUNCHER_SRC="$ROOT_DIR/scripts/agentcell"
 IMAGE="${AGENTCELL_IMAGE:-agentcell}"
-BIN_DIR="${BIN_DIR:-$HOME/bin}"
 CONFIG_DIR="$HOME/.config/agentcell"
 CONFIG_FILE="$CONFIG_DIR/config"
+STATE_DIR="${AGENTCELL_STATE:-$CONFIG_DIR/state}"
+RECORD_FILE="$CONFIG_DIR/install-record"   # что и куда поставлено (читает uninstall.sh)
+
+# Куда ставить команду: BIN_DIR из окружения; иначе туда же, куда в прошлый раз (иначе при
+# обновлении новая команда легла бы в ~/bin, а старая осталась бы на прежнем месте); иначе ~/bin.
+PREVIOUS_LAUNCHER="$(awk -F= '$1 == "LAUNCHER" { sub(/^[^=]*=/, ""); print; exit }' "$RECORD_FILE" 2>/dev/null || true)"
+if [ -z "${BIN_DIR:-}" ] && [ -n "$PREVIOUS_LAUNCHER" ]; then
+    BIN_DIR="$(dirname "$PREVIOUS_LAUNCHER")"
+fi
+BIN_DIR="${BIN_DIR:-$HOME/bin}"
 PLUGINS_DIR="$CONFIG_DIR/plugins"   # куда ставятся плагины (там же их настройки)
 PLUGINS_SRC="$ROOT_DIR/plugins"     # плагины в репозитории
 
-# Должно совпадать с DOCKER_CONTEXT_NAME в scripts/agentcell.
+# Должно совпадать с VM_PROFILE и DOCKER_CONTEXT_NAME в scripts/agentcell.
+VM_PROFILE="agentcell"
 DOCKER_CONTEXT_NAME="colima-agentcell"
+
+# Значения по умолчанию для нового конфига (те же, что в scripts/agentcell).
+DEFAULT_VM_MEMORY=6
+TESTED_COLIMA_MINOR=10   # проверено на Colima 0.10; более старые версии — предупреждение
 
 PLATFORM=linux
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -44,6 +75,32 @@ die() {
         echo "       $line" >&2
     done
     exit 1
+}
+
+info() {
+    echo "INFO: $1"
+}
+
+warn() {
+    echo "WARN: $1"
+}
+
+# Есть ли у скрипта собеседник: вопросы задаём, только если ввод идёт с клавиатуры.
+# Куда идёт вывод, не важно: с `./scripts/install.sh | tee install.log` вопросы тоже работают
+# (подсказка read -p печатается в stderr, то есть в терминал).
+has_terminal() {
+    [ -t 0 ]
+}
+
+# Вопрос «да/нет», по умолчанию «нет». Без терминала ответ всегда «нет».
+ask_yes_no() {
+    local answer=""
+    has_terminal || return 1
+    read -r -p "$1 [y/N] " answer || true
+    case "$answer" in
+        y|Y|yes|YES) return 0 ;;
+    esac
+    return 1
 }
 
 # Значение поля из манифеста плагина (КЛЮЧ=значение). Нет файла или поля — пустая строка.
@@ -79,10 +136,159 @@ plugin_manifest() {
     fi
 }
 
-# Шаблон конфига для macOS. Папок по умолчанию нет: их нужно вписать явно.
-write_config_template() {
+# Значение ключа из основного конфига (для проверок памяти). Нет — пустая строка.
+config_get() {
+    [ -f "$CONFIG_FILE" ] || return 0
+    awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$CONFIG_FILE" 2>/dev/null || true
+}
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripts/install.sh [options]
+
+  (no options)          install or update agentcell
+  --with <plugin>       also install a plugin (can be repeated), e.g. --with kind
+  --without <plugin>    remove a plugin and its settings
+  --check               only check the environment, change nothing
+  --project-dir <dir>   project folder for a new config, no questions (can be repeated)
+  --vm-memory <GiB>     VM memory for a new config, no questions
+
+Environment: CLAUDE_CODE_VERSION, KUBECTL_VERSION, BIN_DIR, AGENTCELL_IMAGE, AGENTCELL_STATE.
+Details: docs/QUICKSTART.md
+EOF
+}
+
+# --- Проверка окружения ----------------------------------------------------------------
+# Сначала собираем все проблемы, потом сообщаем разом, чтобы не чинить их по одной.
+# ERROR — установка невозможна; WARN — можно продолжать, но стоит знать.
+
+PROBLEMS=0
+CREDS_STORE=""   # хранилище паролей docker из ~/.docker/config.json (заполняет check_environment)
+
+problem() {
+    echo "ERROR: $1" >&2
+    shift
+    local line
+    for line in "$@"; do
+        echo "       $line" >&2
+    done
+    PROBLEMS=$((PROBLEMS + 1))
+}
+
+check_environment() {
+    local version major minor memory total_gib free_gib others
+
+    if [ "$(id -u)" -eq 0 ]; then
+        problem "Do not run this script as root or with sudo." \
+            "agentcell lives in your home folder; files created by root would break it."
+    fi
+
+    if [ "$PLATFORM" != "macos" ]; then
+        if ! docker info >/dev/null 2>&1; then
+            problem "Docker is not available." \
+                "Install it (sudo apt install docker.io), add your user to the 'docker' group and log in again."
+        fi
+        return 0
+    fi
+
+    version="$(sw_vers -productVersion 2>/dev/null || echo 0)"
+    if [ "${version%%.*}" -lt 13 ]; then
+        problem "macOS 13 or newer is required (this Mac: $version): the agentcell VM uses virtiofs."
+    fi
+    if [ "$(uname -m)" != "arm64" ]; then
+        warn "This Mac is not Apple Silicon. agentcell is tested only on Apple Silicon."
+    fi
+
+    if ! command -v colima >/dev/null 2>&1; then
+        problem "Colima is not installed." "Install it: brew install colima docker"
+    else
+        version="$( { colima version </dev/null 2>/dev/null || true; } | sed -n 's/^colima version v\{0,1\}//p')"
+        major="${version%%.*}"
+        minor="$(echo "$version" | cut -d. -f2)"
+        case "$major.$minor" in
+            *[!0-9.]*|.|*.|.*)
+                warn "Could not read the Colima version ('$version'). agentcell is tested with Colima 0.$TESTED_COLIMA_MINOR."
+                ;;
+            *)
+                if [ "$major" -eq 0 ] && [ "$minor" -lt "$TESTED_COLIMA_MINOR" ]; then
+                    warn "Colima $version is older than the tested 0.$TESTED_COLIMA_MINOR. Update it: brew upgrade colima"
+                fi
+                ;;
+        esac
+    fi
+
+    # Обёртка podman (пакет podman-docker) называется docker, но не понимает --context,
+    # на котором держится вся работа с VM agentcell.
+    if ! command -v docker >/dev/null 2>&1; then
+        problem "Docker CLI is not installed." "Install it: brew install docker"
+    else
+        version="$(docker --version 2>/dev/null || true)"
+        case "$version" in
+            "Docker version"*) ;;
+            *)
+                problem "The 'docker' command is not Docker CLI: $(command -v docker) says '$version'." \
+                    "agentcell needs Docker CLI: brew install docker" \
+                    "If podman provides 'docker', put /opt/homebrew/bin first in PATH."
+                ;;
+        esac
+    fi
+
+    # Хранилище паролей Docker. После удаления Docker Desktop в ~/.docker/config.json часто
+    # остаётся "credsStore": "desktop" без самой программы, и docker не может скачать образы.
+    CREDS_STORE="$( { sed -n 's/.*"credsStore"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$HOME/.docker/config.json" 2>/dev/null || true; } | head -n 1)"
+    if [ -n "$CREDS_STORE" ] && ! command -v "docker-credential-$CREDS_STORE" >/dev/null 2>&1; then
+        problem "~/.docker/config.json uses \"credsStore\": \"$CREDS_STORE\", but docker-credential-$CREDS_STORE is not installed." \
+            "Docker will fail to download images. This line is often left over from Docker Desktop:" \
+            "remove it from ~/.docker/config.json, or install the helper (for osxkeychain: brew install docker-credential-helper)."
+    fi
+
+    if [ -n "${DOCKER_HOST:-}" ]; then
+        warn "DOCKER_HOST is set ($DOCKER_HOST). agentcell ignores it, but 'kind create cluster' would"
+        echo "      use it instead of the agentcell VM. Unset it before creating kind clusters."
+    fi
+
+    # Ресурсы: VM по умолчанию берёт 6 ГиБ памяти; диск растёт по мере заполнения.
+    memory="${CLI_VM_MEMORY:-$(config_get VM_MEMORY)}"
+    memory="${memory:-$DEFAULT_VM_MEMORY}"
+    total_gib=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
+    case "$memory" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ $((memory * 2)) -gt "$total_gib" ]; then
+                warn "The agentcell VM will take $memory GiB of $total_gib GiB memory. Lower VM_MEMORY if the Mac gets slow."
+            fi
+            ;;
+    esac
+    free_gib="$(df -g "$HOME" | awk 'NR == 2 { print $4 }')"
+    if [ "${free_gib:-0}" -lt 20 ]; then
+        warn "Only ${free_gib:-0} GB free on the disk. The VM and the image need about 10-20 GB."
+    fi
+
+    # Другие VM и Docker на этом Маке agentcell не мешают (у него своя VM и свой
+    # docker-контекст), но занимают память. Сообщаем для сведения.
+    others="$( { colima list </dev/null 2>/dev/null || true; } | awk -v p="$VM_PROFILE" 'NR > 1 && $1 != p && $2 == "Running" { printf "Colima profile %s, ", $1 }')"
+    if command -v podman >/dev/null 2>&1 \
+        && podman machine list --format '{{.Running}}' </dev/null 2>/dev/null | grep -q true; then
+        others="${others}podman machine, "
+    fi
+    if pgrep -q -f 'Docker.app/Contents/MacOS' 2>/dev/null; then
+        others="${others}Docker Desktop, "
+    fi
+    if [ -n "$others" ]; then
+        info "Also running on this Mac: ${others%, }. They do not conflict with agentcell, but use memory."
+    fi
+}
+
+# --- Конфиг (только macOS) ---------------------------------------------------------------
+
+# Пишет конфиг. Аргументы: память VM (ГиБ), затем папки проектов.
+write_config() {
+    local memory="$1" dir
+    shift
     mkdir -p "$CONFIG_DIR"
-    cat > "$CONFIG_FILE" <<'EOF'
+    {
+        cat <<'EOF'
 # Конфиг agentcell (только macOS). Формат: КЛЮЧ=значение, без пробелов вокруг "=" и
 # без кавычек. Строки с # — комментарии. После изменения выполните: agentcell --vm-apply
 
@@ -90,26 +296,121 @@ write_config_template() {
 # agentcell, и только внутри них можно запускать agentcell. По строке на папку.
 # Нельзя: домашнюю папку целиком, а также ~/.ssh, ~/.kube, ~/.aws, ~/.gnupg, ~/.docker,
 # ~/.config, ~/Library и папки, которые их содержат.
-# Пример:
-# PROJECT_DIR=~/src
-# PROJECT_DIR=~/Documents/infra
+EOF
+        for dir in "$@"; do
+            echo "PROJECT_DIR=$dir"
+        done
+        cat <<EOF
 
 # Ресурсы VM: процессоры, память (ГиБ), диск (ГиБ, можно только увеличивать).
 VM_CPU=4
-VM_MEMORY=6
+VM_MEMORY=$memory
 VM_DISK=60
 
 # Доступ контейнеров к сервисам, которые слушают localhost вашего Мака (локальные базы, панели,
 # dev-серверы): 0 — оставить как есть, 1 — закрыть правилом межсетевого экрана в VM.
-# После изменения выполните: agentcell --vm-apply
 BLOCK_HOST_ACCESS=0
 EOF
+    } > "$CONFIG_FILE"
+}
+
+# Есть ли в конфиге хотя бы одна папка проектов. Конфиг без неё (например, незаполненный
+# шаблон от v0.2.0–v0.2.1) считаем отсутствующим и создаём заново.
+config_has_project_dir() {
+    [ -f "$CONFIG_FILE" ] && grep -qE '^[[:space:]]*PROJECT_DIR=' "$CONFIG_FILE"
+}
+
+# Успех, если файл — команда agentcell v0.1.0: скрипт agentcell (строка с IMAGE есть во всех
+# версиях), но без собственной VM (VM_PROFILE появился в v0.2.0).
+is_v010_launcher() {
+    [ -f "$1" ] \
+        && grep -qF 'IMAGE="${AGENTCELL_IMAGE:-agentcell}"' "$1" \
+        && ! grep -qF 'VM_PROFILE=' "$1"
+}
+
+# Проверяет конфиг той же логикой, что и запуск agentcell. При ошибке печатает её.
+config_is_valid() {
+    "$LAUNCHER_SRC" --check-config >/dev/null
+}
+
+# Папок проектов в конфиге нет: создаём конфиг из флагов или вопросами в терминале.
+create_config() {
+    local dirs=() dir memory
+
+    if [ "${#CLI_PROJECT_DIRS[@]}" -gt 0 ]; then
+        write_config "${CLI_VM_MEMORY:-$DEFAULT_VM_MEMORY}" "${CLI_PROJECT_DIRS[@]}"
+        config_is_valid || { rm -f "$CONFIG_FILE"; die "Fix --project-dir and run the script again."; }
+        info "Created the config: $CONFIG_FILE"
+        return
+    fi
+
+    if ! has_terminal; then
+        die "No project folders yet, and there is no terminal to ask for them. Nothing was changed." \
+            "Run the script in a terminal, or pass the folders: ./scripts/install.sh --project-dir <folder>"
+    fi
+
+    echo
+    echo "Which folders hold your projects? The agentcell VM sees only these folders,"
+    echo "and agentcell runs only inside them. One folder per line (~ works), empty line to finish."
+    while true; do
+        dirs=()
+        while read -r -p "Project folder: " dir && [ -n "$dir" ]; do
+            dirs+=("$dir")
+        done
+        [ "${#dirs[@]}" -gt 0 ] || die "No folders given. Nothing was changed."
+        memory="${CLI_VM_MEMORY:-}"
+        if [ -z "$memory" ]; then
+            read -r -p "VM memory in GiB [$DEFAULT_VM_MEMORY]: " memory || true
+        fi
+        write_config "${memory:-$DEFAULT_VM_MEMORY}" "${dirs[@]}"
+        if config_is_valid; then
+            info "Created the config: $CONFIG_FILE (change it later and run: agentcell --vm-apply)"
+            return
+        fi
+        rm -f "$CONFIG_FILE"
+        echo "Let's try again."
+    done
+}
+
+# --- Образ от v0.1.0 в других docker-контекстах (только macOS) ----------------------
+# v0.1.0 собирал образ в вашем текущем Docker (обычно Colima default). Ищем его только в
+# контекстах с локальным сокетом, которые сейчас работают, и только наш: точка входа claude.
+# Тот же поиск есть в scripts/uninstall.sh (find_image_contexts): держите их в синхроне.
+
+remove_old_images() {
+    local ctx host sock entry not_running=""
+    for ctx in $(docker context ls --format '{{.Name}}' 2>/dev/null); do
+        [ "$ctx" != "$DOCKER_CONTEXT_NAME" ] || continue
+        host="$(docker context inspect "$ctx" --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+        case "$host" in
+            unix://*) sock="${host#unix://}" ;;
+            *) continue ;;
+        esac
+        if [ ! -S "$sock" ]; then
+            not_running="$not_running $ctx"
+            continue
+        fi
+        entry="$(docker --context "$ctx" image inspect "$IMAGE" --format '{{json .Config.Entrypoint}}' 2>/dev/null || true)"
+        [ "$entry" = '["claude"]' ] || continue
+        info "Found the old agentcell image (from v0.1.0) in Docker context '$ctx'. It is not used any more."
+        if ask_yes_no "Remove it from '$ctx'?"; then
+            docker --context "$ctx" rmi "$IMAGE" >/dev/null && info "Removed the old image from '$ctx'"
+        else
+            echo "      To remove it later: docker --context $ctx rmi $IMAGE"
+        fi
+    done
+    if [ -n "$not_running" ]; then
+        info "Docker contexts not running, not checked for the old image:$not_running"
+    fi
 }
 
 # --- Разбор аргументов ---------------------------------------------------------------
 
 WITH=""      # плагины, которые нужно поставить, через пробел
 WITHOUT=""   # плагины, которые нужно убрать, через пробел
+CHECK_ONLY=0
+CLI_PROJECT_DIRS=()
+CLI_VM_MEMORY=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --with)
@@ -122,11 +423,34 @@ while [ $# -gt 0 ]; do
             WITHOUT="$WITHOUT $2"
             shift 2
             ;;
+        --project-dir)
+            [ $# -ge 2 ] || die "--project-dir needs a folder."
+            CLI_PROJECT_DIRS+=("$2")
+            shift 2
+            ;;
+        --vm-memory)
+            [ $# -ge 2 ] || die "--vm-memory needs a number of GiB."
+            CLI_VM_MEMORY="$2"
+            shift 2
+            ;;
+        --check)
+            CHECK_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
         *)
-            die "Unknown argument: $1" "Usage: ./scripts/install.sh [--with <plugin>] [--without <plugin>]"
+            die "Unknown argument: $1" "Run ./scripts/install.sh --help"
             ;;
     esac
 done
+
+case "$CLI_VM_MEMORY" in
+    ''|[1-9]|[1-9][0-9]) ;;
+    *) die "--vm-memory must be a whole number of GiB, got '$CLI_VM_MEMORY'." ;;
+esac
 
 # --- Плагины: проверка до любых изменений ----------------------------------------------
 
@@ -174,6 +498,52 @@ for name in $FINAL; do
     done
 done
 
+# --- Окружение ----------------------------------------------------------------------------
+
+check_environment
+# Существующий конфиг проверяем сразу, чтобы установка не упала на середине.
+if [ "$PROBLEMS" -eq 0 ] && [ "$PLATFORM" = "macos" ] && config_has_project_dir && ! config_is_valid; then
+    problem "The config has an error (see above): $CONFIG_FILE"
+fi
+case " $FINAL " in
+    *" kind "*)
+        if [ "$PLATFORM" = "macos" ] && ! command -v kind >/dev/null 2>&1; then
+            warn "kind is not installed. The kind plugin needs it to create clusters: brew install kind"
+        fi
+        ;;
+esac
+if [ "$PROBLEMS" -gt 0 ]; then
+    die "Fix the problems above and run this script again. Nothing was changed."
+fi
+if [ "$CHECK_ONLY" = "1" ]; then
+    info "The environment is ready for agentcell. Nothing was changed."
+    exit 0
+fi
+
+# Что за установка перед нами: впервые, обновление с v0.1.0 или обновление v0.2.x.
+UPGRADE_FROM_010=0
+if [ "$PLATFORM" = "macos" ] && is_v010_launcher "$BIN_DIR/agentcell"; then
+    UPGRADE_FROM_010=1
+    info "Found agentcell v0.1.0: upgrading. Your login and settings are kept."
+elif [ -f "$BIN_DIR/agentcell" ]; then
+    info "Updating agentcell. Your login and settings are kept."
+fi
+
+# --- Конфиг (только macOS) ------------------------------------------------------------------
+# До изменения плагинов: если пользователь передумает на вопросах, ничего не будет изменено.
+
+if [ "$PLATFORM" = "macos" ]; then
+    if ! config_has_project_dir; then
+        if [ -f "$CONFIG_FILE" ]; then
+            info "The config has no project folders yet: $CONFIG_FILE"
+        fi
+        create_config
+    elif [ "${#CLI_PROJECT_DIRS[@]}" -gt 0 ] || [ -n "$CLI_VM_MEMORY" ]; then
+        warn "--project-dir and --vm-memory are used only when the config has no project folders yet."
+        echo "      Edit $CONFIG_FILE instead and run: agentcell --vm-apply"
+    fi
+fi
+
 # --- Плагины: установка и удаление -------------------------------------------------------
 
 for name in $WITHOUT; do
@@ -181,7 +551,7 @@ for name in $WITHOUT; do
         rm -rf "${PLUGINS_DIR:?}/$name"
         echo "OK: Plugin '$name' removed (its settings are removed too)"
     else
-        echo "WARN: Plugin '$name' is not installed, nothing to remove"
+        warn "Plugin '$name' is not installed, nothing to remove"
     fi
 done
 
@@ -196,40 +566,47 @@ for name in $FINAL; do
         fi
         echo "OK: Plugin '$name' installed: $(manifest_get "$PLUGINS_SRC/$name/plugin.conf" SUMMARY)"
     else
-        echo "WARN: Plugin '$name' is not in this repository, left as it is"
+        warn "Plugin '$name' is not in this repository, left as it is"
     fi
 done
 
-# --- Docker и VM ---------------------------------------------------------------------------
+# --- VM ------------------------------------------------------------------------------------
 
 if [ "$PLATFORM" = "macos" ]; then
-    if ! command -v colima >/dev/null 2>&1 || ! command -v docker >/dev/null 2>&1; then
-        die "Colima or Docker CLI is not installed. Install them: brew install colima docker"
-    fi
-
-    if [ ! -f "$CONFIG_FILE" ]; then
-        write_config_template
-        echo "INFO: Created config template: $CONFIG_FILE"
-        echo "Next: add your project folders (PROJECT_DIR=...) to it and run this script again."
-        exit 1
-    fi
-
     # VM создаёт и проверяет сам скрипт запуска из репозитория: логика VM живёт в одном месте.
-    "$ROOT_DIR/scripts/agentcell" --vm-apply
+    "$LAUNCHER_SRC" --vm-apply
     DOCKER_CMD=(docker --context "$DOCKER_CONTEXT_NAME")
 else
-    if ! docker info >/dev/null 2>&1; then
-        die "Docker is not available. Install it (sudo apt install docker.io), add your user to the 'docker' group and log in again."
-    fi
     DOCKER_CMD=(docker)
 fi
 
 # --- Образ ------------------------------------------------------------------------------------
 
-# --pull и --no-cache нужны, чтобы повторный запуск действительно обновлял
-# Claude Code: иначе Docker возьмёт из кэша старый слой с npm install.
+# Базовый образ (FROM в Dockerfile) скачиваем отдельно, до сборки, и с повторами. Сборка
+# ждёт ответа реестра недолго и падает с DeadlineExceeded, если в это время macOS спрашивает
+# пароль для docker-credential-osxkeychain (доступ docker к связке ключей) или сеть медленная;
+# docker pull в таких случаях просто ждёт. Заодно так базовый образ всегда свежий.
+BASE_IMAGE="$(awk '$1 == "FROM" { print $2; exit }' "$ROOT_DIR/Dockerfile")"
+if [ "$PLATFORM" = "macos" ] && [ "$CREDS_STORE" = "osxkeychain" ]; then
+    info "macOS may ask for your password so that docker-credential-osxkeychain can read the keychain."
+    echo "      This is Docker, not agentcell. Choose 'Always Allow' so it does not ask again."
+fi
+info "Downloading the base image $BASE_IMAGE..."
+attempt=1
+until "${DOCKER_CMD[@]}" pull "$BASE_IMAGE"; do
+    if [ "$attempt" -ge 3 ]; then
+        die "Could not download $BASE_IMAGE after 3 attempts." \
+            "Check the network and run this script again."
+    fi
+    warn "Download failed, retrying in 10 seconds (attempt $attempt of 3)..."
+    attempt=$((attempt + 1))
+    sleep 10
+done
+
+# --no-cache нужен, чтобы повторный запуск действительно обновлял Claude Code: иначе Docker
+# возьмёт из кэша старый слой с npm install. --pull не нужен: базовый образ скачан выше.
 # Dockerfile подаётся через stdin, чтобы docker не отправлял в сборку всю папку проекта.
-BUILD_ARGS=(build --pull --no-cache
+BUILD_ARGS=(build --no-cache
     --build-arg "CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION:-latest}")
 if [ -n "${KUBECTL_VERSION:-}" ]; then
     BUILD_ARGS+=(--build-arg "KUBECTL_VERSION=$KUBECTL_VERSION")
@@ -241,26 +618,48 @@ for name in $FINAL; do
     done
 done
 
-echo "INFO: Plugins in the image: ${FINAL:-none}"
-echo "INFO: Building image '$IMAGE' (fresh install, no cache)..."
+info "Plugins in the image: ${FINAL:-none}"
+info "Building image '$IMAGE' (fresh install, no cache)..."
 "${DOCKER_CMD[@]}" "${BUILD_ARGS[@]}" -t "$IMAGE" - < "$ROOT_DIR/Dockerfile"
 
-mkdir -p "$BIN_DIR"
-install -m 755 "$ROOT_DIR/scripts/agentcell" "$BIN_DIR/agentcell"
+# --- Команда agentcell ----------------------------------------------------------------------
+
+mkdir -p "$BIN_DIR" "$CONFIG_DIR"
+install -m 755 "$LAUNCHER_SRC" "$BIN_DIR/agentcell"
 echo "OK: Launcher installed to $BIN_DIR/agentcell"
+
+# Запись для scripts/uninstall.sh: куда поставлены команда и хранилище (их можно
+# переопределить переменными, и без записи удаление искало бы только пути по умолчанию).
+cat > "$RECORD_FILE" <<EOF
+# Что поставил scripts/install.sh. Читает scripts/uninstall.sh. Не редактируйте.
+LAUNCHER=$BIN_DIR/agentcell
+STATE=$STATE_DIR
+IMAGE=$IMAGE
+EOF
+
+# Старый образ бывает только после v0.1.0: при других установках не ищем.
+if [ "$PLATFORM" = "macos" ] && [ "$UPGRADE_FROM_010" = "1" ]; then
+    remove_old_images
+fi
 
 case ":$PATH:" in
     *":$BIN_DIR:"*)
-        echo "OK: $BIN_DIR is already in PATH"
+        # Другая команда agentcell раньше в PATH (например, старая копия в другой папке)
+        # перехватила бы запуск.
+        found="$(command -v agentcell 2>/dev/null || true)"
+        if [ -n "$found" ] && [ "$found" != "$BIN_DIR/agentcell" ]; then
+            warn "Another agentcell comes first in PATH: $found"
+            echo "      Remove it, or put $BIN_DIR before its folder in PATH."
+        fi
         ;;
     *)
-        echo "WARN: $BIN_DIR is not in PATH. Add it:"
+        warn "$BIN_DIR is not in PATH. Add it:"
         echo "      echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.zshrc   (bash: ~/.bashrc)"
         ;;
 esac
 
 echo ""
-echo "Next: cd into a project folder and run: agentcell"
+echo "Done. cd into a project folder and run: agentcell"
 for name in $FINAL; do
     echo "      plugin $name: see docs/plugins/$name.md"
 done

@@ -24,25 +24,27 @@
 
 ## Что нужно
 
-- macOS 13+ (Colima и Docker CLI) или Linux с Docker (рассчитано на Debian 13).
-  **Linux в версии v0.2.0 не проверялся:** проверка запланирована, до неё работа на Linux
-  не гарантируется. Основная платформа — macOS.
+- macOS 13+ на Apple Silicon (Intel не проверялся), Homebrew и `brew install colima docker`.
+- Или Linux с Docker (проверено на Ubuntu 26.04 arm64). На Linux нет собственной VM, поэтому
+  защита слабее, чем на macOS: см. [docs/SECURITY.md](docs/SECURITY.md).
 - Аккаунт Claude с подпиской Pro/Max или API-ключ из Anthropic Console.
 
-## Установка и запуск
+## Установка, обновление, удаление
 
 ```bash
-./scripts/install.sh      # macOS: первый раз создаёт конфиг — впишите PROJECT_DIR и запустите снова
-cd ~/путь/к/проекту
+./scripts/install.sh      # установка и обновление с любой версии; первый раз спросит папки проектов
+./scripts/uninstall.sh    # удаление; покажет, что удалит, и спросит подтверждение
+```
+
+Затем в папке проекта:
+
+```bash
 agentcell                 # интерактивная сессия Claude Code
 ```
 
-Повторный запуск `./scripts/install.sh` обновляет Claude Code.
-
-**Если у вас уже стоит v0.1.0 (macOS):** `git pull`, затем `./scripts/install.sh`. Он
-создаст конфиг и остановится: впишите в него `PROJECT_DIR` (папки с проектами) и запустите
-установку снова. Вход в аккаунт сохранится. Подробно: [docs/QUICKSTART.md](docs/QUICKSTART.md),
-раздел 8.
+При обновлении вход в аккаунт сохраняется. С v0.1.0 главное отличие: `agentcell` запускается
+только внутри папок проектов, которые вы указали при установке. Подробно:
+[docs/QUICKSTART.md](docs/QUICKSTART.md).
 
 Другие режимы:
 
@@ -70,7 +72,7 @@ agentcell --shell                                 # bash внутри конте
 ## Документация
 
 Все подробности — в [docs/README.md](docs/README.md): установка по шагам, конфиг, плагины,
-устройство, безопасность. История изменений — в [CHANGELOG.md](CHANGELOG.md).
+устройство, безопасность, удаление. История изменений — в [CHANGELOG.md](CHANGELOG.md).
 
 ## Контакты
 

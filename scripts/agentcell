@@ -12,6 +12,7 @@
 #   agentcell --vm-status     состояние VM, папки из конфига, сессии в VM и плагины
 #   agentcell --vm-stop       остановить VM (освободить память); следующий запуск поднимет её сам
 #   agentcell --vm-apply      создать VM или применить изменённый конфиг (VM перезапускается)
+#   agentcell --check-config  проверить конфиг, VM не трогая (её вызывает scripts/install.sh)
 #
 # Настройки через переменные окружения:
 #   AGENTCELL_IMAGE            имя Docker-образа (по умолчанию agentcell)
@@ -23,7 +24,7 @@
 # Описание: docs/PLUGINS.md.
 #
 # На macOS папки проектов и ресурсы VM задаются в ~/.config/agentcell/config
-# (шаблон создаёт scripts/install.sh).
+# (его создаёт scripts/install.sh, спросив папки проектов).
 set -euo pipefail
 
 OS="$(uname -s)"
@@ -190,7 +191,7 @@ check_number() {
 load_config() {
     local line key value dir
     [ -f "$CONFIG_FILE" ] || die "Config not found: $CONFIG_FILE" \
-        "Run scripts/install.sh from the repository: it creates the config template."
+        "Run scripts/install.sh from the repository: it asks for your project folders and creates the config."
 
     while IFS= read -r line || [ -n "$line" ]; do
         # Убираем пробелы по краям и возврат каретки (если файл сохранён с Windows-переводами строк).
@@ -654,6 +655,11 @@ if is_mac; then
     check_no_overlap
 
     case "${1:-}" in
+        --check-config)
+            # Служебная команда для scripts/install.sh: конфиг уже прочитан и проверен выше.
+            # Успех — без вывода, ошибки печатаются проверками выше.
+            exit 0
+            ;;
         --vm-apply)
             vm_lock
             cmd_vm_apply
@@ -671,7 +677,7 @@ if is_mac; then
     vm_unlock
 else
     case "${1:-}" in
-        --vm-status|--vm-stop|--vm-apply)
+        --vm-status|--vm-stop|--vm-apply|--check-config)
             die "$1 works only on macOS: on Linux Docker runs directly on the host, without a VM."
             ;;
     esac

@@ -10,11 +10,12 @@ Colima, которая не видит домашнюю папку. Необяз
 
 | Файл | О чём |
 |---|---|
-| [QUICKSTART.md](QUICKSTART.md) | Установка, конфиг, первый вход, повседневное использование, плагины, обновление, переход с v0.1.0, удаление, частые проблемы |
+| [QUICKSTART.md](QUICKSTART.md) | Требования, установка и обновление с любой версии, первый вход, повседневное использование, конфиг, плагины, частые проблемы, удаление |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Как всё устроено и почему сделано именно так |
 | [SECURITY.md](SECURITY.md) | Что изоляция защищает, что нет, плагины, как ужесточить |
 | [PLUGINS.md](PLUGINS.md) | Как устроены плагины: установка, включение, манифест, функции, совместимость, как написать свой |
 | [plugins/kind.md](plugins/kind.md) | Плагин kind: доступ агента к локальному kind-кластеру |
+| [UNINSTALL.md](UNINSTALL.md) | Удаление любой версии скриптом: что удаляется, что не трогается, переустановка |
 | [CREDITS.md](CREDITS.md) | Сторонние компоненты и их условия |
 
 ---
@@ -30,7 +31,8 @@ Colima, которая не видит домашнюю папку. Необяз
 |---|---|
 | `Dockerfile` | Образ: `node:24` + `npm install -g @anthropic-ai/claude-code`, `ENTRYPOINT ["claude"]`; kubectl (версия закреплена, sha256) только при `WITH_KUBECTL=1` (плагин kind). Файлы проекта в образ не копируются. |
 | `scripts/agentcell` | Скрипт запуска на хосте (копируется в `~/bin`): проверки, на macOS — управление VM Colima `agentcell` (`--vm-*`), загрузка плагинов (`load_plugins`) и их функции, затем `docker run` с изоляцией. |
-| `scripts/install.sh` | Плагины (`--with`, `--without`), на macOS шаблон конфига и `agentcell --vm-apply`, затем сборка образа (`--pull --no-cache`, с аргументами плагинов) и установка команды `agentcell`. Он же — обновление. |
+| `scripts/install.sh` | Установка и обновление с любой версии: проверка окружения (`--check`), плагины (`--with`, `--without`), на macOS конфиг (вопросы или `--project-dir`) и `agentcell --vm-apply`, сборка образа, установка команды `agentcell`, запись `install-record`, при переходе с v0.1.0 — удаление старого образа. |
+| `scripts/uninstall.sh` | Удаление любой версии (`--keep-state`, `--plugin <имя>`): только опознанное как agentcell, со списком и подтверждением. |
 | `plugins/<имя>/` | Плагины: манифест `plugin.conf`, код `plugin.sh`, пример настроек `config.example`. Сейчас один: `kind`. |
 | `README.md` | Краткое описание для человека. |
 | `CHANGELOG.md` | История изменений. |
@@ -38,6 +40,8 @@ Colima, которая не видит домашнюю папку. Необяз
 
 Файлы на компьютере пользователя: `~/.config/agentcell/config` (конфиг, macOS),
 `~/.config/agentcell/vm-applied` (с какими настройками запущена VM),
+`~/.config/agentcell/vm.lock` (замок на время старта VM),
+`~/.config/agentcell/install-record` (пути команды и хранилища, имя образа; читают `install.sh` и `uninstall.sh`),
 `~/.config/agentcell/plugins/<имя>/` (установленный плагин и его настройки `config`),
 `~/.config/agentcell/state` (хранилище = `/home/agent`).
 
@@ -55,8 +59,8 @@ Colima, которая не видит домашнюю папку. Необяз
    `--security-opt no-new-privileges`. Не добавлять `--privileged`, не убирать `--user`.
 4. **Защита от запуска не из той папки остаётся:** Linux — отказ из `~` и `/` (обход
    только через `AGENTCELL_ALLOW_ANY_DIR=1`); macOS — только внутри `PROJECT_DIR`.
-5. **Обновление = пересборка образа с `--pull --no-cache`.** Иначе Docker возьмёт из кэша
-   старый слой с установкой Claude Code.
+5. **Обновление = свежий базовый образ (`docker pull`) и пересборка с `--no-cache`.** Иначе
+   Docker возьмёт из кэша старый слой с установкой Claude Code.
 6. **Пути внутри контейнера (`/workspace`, `/home/agent`) задаются только в скрипте запуска.**
    В Dockerfile их нет.
 7. **Скрипты совместимы с bash 3.2** (системный bash в macOS): без `mapfile`, без
@@ -103,12 +107,13 @@ Colima, которая не видит домашнюю папку. Необяз
 | Версию kubectl | `KUBECTL_VERSION` при запуске `scripts/install.sh --with kind` или `ARG` в `Dockerfile` |
 | Набор инструментов в образе | `Dockerfile` (добавить `apt-get install`) |
 | Флаги изоляции, пути в контейнере, имя образа, переменные | `scripts/agentcell` |
-| Ключи конфига, проверки папок, список `SENSITIVE_NAMES` | `scripts/agentcell` (`load_config`, `check_*`) и шаблон в `scripts/install.sh` |
+| Ключи конфига, проверки папок, список `SENSITIVE_NAMES` | `scripts/agentcell` (`load_config`, `check_*`) и шаблон в `scripts/install.sh` (`write_config`) |
 | Управление VM | `scripts/agentcell` (функции `vm_*`, `cmd_vm_*`) |
 | Права агента в kind, срок токена | `plugins/kind/plugin.sh` (`kind_apply_rbac`, `kind_apply_admin_mode`), настройки `plugins/kind/config.example` |
 | Новый плагин | `plugins/<имя>/` и `docs/plugins/<имя>.md`; правила в `docs/PLUGINS.md` |
 | Как плагины загружаются, их API (`plugin_*`) | `scripts/agentcell` (раздел «Плагины») и `scripts/install.sh` |
-| Процесс установки и обновления | `scripts/install.sh` |
+| Процесс установки и обновления, проверки окружения | `scripts/install.sh` (`check_environment`, `create_config`) |
+| Что удаляет `uninstall.sh` и как опознаёт своё | `scripts/uninstall.sh` (`is_agentcell_launcher`, `find_image_contexts`) |
 
 ### Правила работы над проектом
 

@@ -19,6 +19,7 @@
 ```bash
 ./scripts/install.sh --with kind     # ставит плагин и пересобирает образ с kubectl
 ./scripts/install.sh --without kind  # убирает плагин; образ без kubectl пересоберётся
+./scripts/uninstall.sh --plugin kind # то же и удаляет kubeconfig агента; кластеры не трогает
 ```
 
 Образ получает kubectl (версия закреплена, `v1.37.2`, файл сверяется с контрольной суммой)
