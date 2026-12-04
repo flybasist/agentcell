@@ -56,13 +56,13 @@ AGENTCELL_KIND_CLUSTER=lab agentcell
 Смотреть ноды, namespaces, storageclasses и CRD он тоже может. Привилегированные поды
 запрещены.
 
-**3. Если нужны права на весь кластер** (CRD, операторы) — только на эту сессию:
+**3. Если нужны права на весь кластер** (CRD, операторы). Режим по умолчанию запрещён:
+сначала прочитайте раздел «cluster-admin» ниже, затем задайте `ALLOW_ADMIN=True` в
+`~/.config/agentcell/plugins/kind/config` и запустите:
 
 ```bash
 AGENTCELL_KIND_CLUSTER=lab AGENTCELL_KIND_ADMIN=1 agentcell
 ```
-
-Прочитайте перед этим раздел «cluster-admin» ниже.
 
 **Полезное:**
 
@@ -81,13 +81,17 @@ DOCKER_CONTEXT=colima-agentcell kind delete cluster --name lab \
 | Переменная | Что делает |
 |---|---|
 | `AGENTCELL_KIND_CLUSTER=<имя>` | включает плагин в этой сессии и называет кластер |
-| `AGENTCELL_KIND_ADMIN=1` | на эту сессию даёт агенту cluster-admin (опасно) |
+| `AGENTCELL_KIND_ADMIN=1` | даёт агенту cluster-admin (опасно); нужен ещё `ALLOW_ADMIN=True` |
 
 Настройки лежат в `~/.config/agentcell/plugins/kind/config`:
 
 | Ключ | Что делает | По умолчанию |
 |---|---|---|
 | `KIND_TOKEN_TTL` | срок токена агента: число и буква `h` или `m` (`8h`, `90m`) | `8h` |
+| `ALLOW_ADMIN` | `True` разрешает `AGENTCELL_KIND_ADMIN=1`; любое другое значение — запрещено | `False` |
+
+Файл настроек, созданный до v0.3.0, установщик не перезаписывает: строку `ALLOW_ADMIN`
+допишите сами, если она нужна.
 
 Токен истёк (`kubectl` отвечает `Unauthorized`) или кластер пересоздан: перезапустите
 `agentcell`. Изменённые настройки вступают в силу при следующем запуске, VM
@@ -122,7 +126,9 @@ DOCKER_CONTEXT=colima-agentcell kind delete cluster --name lab \
 
 Отдельный файл на кластер и переменная `KUBECONFIG` нужны, чтобы параллельные сессии с
 разными кластерами не перезаписывали друг другу доступ. В сессии без плагина переменной
-нет, контейнер не в сети кластера, а токен истекает сам, поэтому старые файлы не мешают.
+нет и контейнер не в сети кластера, но старые файлы остаются в хранилище, пока не истекут
+их токены (`KIND_TOKEN_TTL`). Если папка `.kube` в хранилище подменена ссылкой, плагин
+откажется писать.
 
 Права администратора кластера остаются у плагина на хосте: он работает с кластером через
 `docker exec` в ноду. Агенту достаётся только токен ServiceAccount, kubectl на Маке не
@@ -138,15 +144,19 @@ DOCKER_CONTEXT=colima-agentcell kind delete cluster --name lab \
 - **Права в своём namespace.** Namespace агент изменить не может, значит, и метку Pod
   Security снять не может. Привилегированные поды, `hostPath` и `hostNetwork` отклоняются.
 - **cluster-admin.** Ноды kind — привилегированные контейнеры. Агент с правами cluster-admin
-  может создать под с доступом к ноде и из неё выйти в VM agentcell, а там он увидит все
-  `PROJECT_DIR` и хранилище. Поэтому по умолчанию таких прав нет, а `AGENTCELL_KIND_ADMIN=1`
-  действует только на одну сессию. Следующий запуск без этой переменной снимает права. Это
-  касается и параллельных сессий: обычный запуск при работающей сессии с cluster-admin
-  снимет права и у неё. Включайте режим только если задача требует CRD, операторов или
-  других объектов уровня кластера, и только после коммита во всех проектах из
-  `PROJECT_DIR`.
-- **Доступ к Маку.** Поды кластера ходят в сеть через ту же VM. Опция `BLOCK_HOST_ACCESS=1`
-  (см. [SECURITY.md](../SECURITY.md)) закрывает доступ к хосту и им тоже.
+  может создать под с доступом к ноде и из неё выйти в VM agentcell. Там он увидит все
+  `PROJECT_DIR` и хранилище и сможет удалить сетевые правила, а значит, достать до localhost
+  Мака — в том числе до вашего `kubectl proxy` или туннеля в боевой кластер
+  ([SECURITY.md](../SECURITY.md), случай 3).
+  - Поэтому таких прав по умолчанию нет. Нужны **оба** разрешения: `ALLOW_ADMIN=True` в
+    настройках плагина (агенту они не видны) и `AGENTCELL_KIND_ADMIN=1` при запуске.
+  - При `NET_MODE=whitelist` или `NET_DENY` режим запрещён всегда.
+  - Права снимает не выход из сессии, а следующий запуск того же кластера без переменной (он
+    снимает их и у параллельной сессии).
+  - Перед включением остановите прокси и туннели на Маке и сделайте коммит во всех проектах
+    из `PROJECT_DIR`; после работы верните `ALLOW_ADMIN=False`.
+- **Сеть.** Поды кластера ходят в сеть через ту же VM, поэтому `HOST_ACCESS`, `NET_DENY` и
+  `NET_MODE` (см. [SECURITY.md](../SECURITY.md)) действуют и на них.
 
 ## Частые проблемы
 
@@ -157,7 +167,9 @@ DOCKER_CONTEXT=colima-agentcell kind delete cluster --name lab \
 | `... has nodes in the agentcell VM (...), but none is named '...-control-plane'` | Плагин работает только с нодой, которую kind называет `<кластер>-control-plane`. |
 | `The image ... was built without kubectl` | Пересоберите образ с плагином: `./scripts/install.sh --with kind`. |
 | `KIND_TOKEN_TTL must look like 8h or 90m` | Исправьте значение в `~/.config/agentcell/plugins/kind/config`. |
-| `Unknown setting` / `Bad line` в файле настроек | В `config` допустим только ключ `KIND_TOKEN_TTL`, формат `КЛЮЧ=значение`. |
+| `Unknown setting` / `Bad line` в файле настроек | В `config` допустимы только ключи `KIND_TOKEN_TTL` и `ALLOW_ADMIN`, формат `КЛЮЧ=значение`. |
+| `AGENTCELL_KIND_ADMIN=1 is not allowed: set ALLOW_ADMIN=True ...` | Режим запрещён по умолчанию. Прочитайте раздел «cluster-admin», затем разрешите в настройках плагина. |
+| `AGENTCELL_KIND_ADMIN=1 is not allowed with NET_MODE=whitelist or NET_DENY` | Администратор мог бы снять правила: уберите переменную или ограничения. |
 | `kubectl`: `Unauthorized` | Истёк токен или кластер пересоздан. Перезапустите `agentcell`. |
 | `kind cluster '...' did not become ready in 90 seconds` | Кластер не поднялся: `docker --context colima-agentcell logs <кластер>-control-plane`, затем запустите `agentcell` снова. |
 | `Plugin 'kind' supports only: macos` | Плагин работает только на macOS. |

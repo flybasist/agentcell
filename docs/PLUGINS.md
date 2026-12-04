@@ -86,7 +86,9 @@ AGENTCELL_KIND_CLUSTER=lab agentcell
 Плагин работает в процессе ядра, поэтому ему доступны его функции и переменные:
 
 - функции: `die` (ошибка и выход), `info`, `warn`, `dkr` (docker в VM agentcell на macOS),
-  `real_dir`, `profile_state`;
+  `real_dir`, `profile_state`,
+  `parse_bool` (значение True/False из настроек), `net_restricted` (заданы ли сетевые
+  ограничения);
 - переменные: `IMAGE`, `STATE_REAL`, `CELL_HOME`, `CELL_WORKDIR`, `CONFIG_DIR`,
   `PLUGINS_DIR`, `VM_PROFILE`, `DOCKER_CONTEXT_NAME`.
 
@@ -94,7 +96,7 @@ AGENTCELL_KIND_CLUSTER=lab agentcell
 
 | Функция | Что делает |
 |---|---|
-| `plugin_add_network <сеть>` | подключает контейнер к docker-сети |
+| `plugin_add_network <сеть>` | подключает контейнер к docker-сети (кроме `host` и `container:*`) |
 | `plugin_add_env ИМЯ=значение` | передаёт переменную в контейнер |
 | `plugin_add_env ИМЯ` | то же, но по имени: значение берётся из окружения хоста и не попадает в аргументы команды (так передают секреты) |
 

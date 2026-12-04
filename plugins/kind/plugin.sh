@@ -7,12 +7,13 @@
 #
 # Плагин включается переменной окружения; без неё он ничего не делает:
 #   AGENTCELL_KIND_CLUSTER=<имя>   подключить агента к кластеру с этим именем
-#   AGENTCELL_KIND_ADMIN=1         на эту сессию дать агенту cluster-admin (опасно)
+#   AGENTCELL_KIND_ADMIN=1         дать агенту cluster-admin (опасно, нужен ALLOW_ADMIN=True)
 # Настройки лежат в ~/.config/agentcell/plugins/kind/config (см. config.example).
 
 KIND_NAMESPACE="agent"   # namespace, в котором агент — администратор
 KIND_SA="agentcell"      # ServiceAccount агента
 KIND_TOKEN_TTL=8h        # срок токена агента (настройка плагина)
+ALLOW_ADMIN=False        # True разрешает AGENTCELL_KIND_ADMIN=1 (настройка плагина)
 
 # --- Точки входа плагина (вызывает ядро) -------------------------------------------
 
@@ -27,8 +28,11 @@ kind_check() {
     KIND_CLUSTER="$AGENTCELL_KIND_CLUSTER"
     KIND_NODE="$KIND_CLUSTER-control-plane"
     KIND_KUBECONFIG_NAME="agentcell-$KIND_CLUSTER.config"
-    plugin_read_config kind KIND_TOKEN_TTL
+    plugin_read_config kind KIND_TOKEN_TTL ALLOW_ADMIN
     kind_check_ttl "$KIND_TOKEN_TTL"
+    if [ "${AGENTCELL_KIND_ADMIN:-0}" = "1" ]; then
+        kind_check_admin_allowed
+    fi
     kind_check_image
     kind_check_cluster
 }
@@ -47,8 +51,8 @@ kind_prepare() {
 
 # Строки для agentcell --vm-status.
 kind_status() {
-    plugin_read_config kind KIND_TOKEN_TTL
-    echo "Plugin kind: installed (agent token lifetime: $KIND_TOKEN_TTL)"
+    plugin_read_config kind KIND_TOKEN_TTL ALLOW_ADMIN
+    echo "Plugin kind: installed (agent token lifetime: $KIND_TOKEN_TTL, admin mode allowed: $ALLOW_ADMIN)"
     echo "  use: AGENTCELL_KIND_CLUSTER=<cluster> agentcell"
     if [ "$(profile_state "$VM_PROFILE")" = "Running" ]; then
         echo "  kind nodes:"
@@ -76,6 +80,20 @@ kind_check_image() {
     has="$(dkr image inspect -f '{{index .Config.Labels "agentcell.kubectl"}}' "$IMAGE" 2>/dev/null || true)"
     [ "$has" = "1" ] || die "The image '$IMAGE' was built without kubectl, which the kind plugin needs." \
         "Rebuild it: ./scripts/install.sh --with kind"
+}
+
+# cluster-admin позволяет выбраться из кластера в VM, а там снять сетевые правила
+# (подробно: docs/SECURITY.md). Поэтому одной переменной мало: нужно разрешение в настройках
+# плагина, которые агенту не видны, а при белом или чёрном списке режим запрещён совсем.
+kind_check_admin_allowed() {
+    local file="$PLUGINS_DIR/kind/config"
+    [ "$(parse_bool ALLOW_ADMIN "$ALLOW_ADMIN" "$file")" = "1" ] \
+        || die "AGENTCELL_KIND_ADMIN=1 is not allowed: set ALLOW_ADMIN=True in $file" \
+            "Read docs/SECURITY.md first: a cluster admin can escape into the VM and reach your Mac."
+    if net_restricted; then
+        die "AGENTCELL_KIND_ADMIN=1 is not allowed with NET_MODE=whitelist or NET_DENY:" \
+            "a cluster admin could remove the network rules."
+    fi
 }
 
 # --- Работа с кластером ------------------------------------------------------------
@@ -244,8 +262,8 @@ subjects:
 EOF
 }
 
-# cluster-admin — только на одну сессию по AGENTCELL_KIND_ADMIN=1. Запуск без неё
-# убирает привязку: права пропадают сразу, даже если старый токен ещё не истёк.
+# cluster-admin даётся по AGENTCELL_KIND_ADMIN=1 и остаётся после выхода из сессии. Следующий
+# запуск без переменной убирает привязку: права пропадают сразу, даже если токен не истёк.
 # Привязка общая для кластера: обычный запуск, начатый при работающей сессии с
 # AGENTCELL_KIND_ADMIN=1, снимет права и у неё.
 kind_apply_admin_mode() {
@@ -264,8 +282,9 @@ subjects:
   name: $KIND_SA
   namespace: $KIND_NAMESPACE
 EOF
-        warn "The agent has cluster-admin in kind cluster '$KIND_CLUSTER' for this session."
+        warn "The agent has cluster-admin in kind cluster '$KIND_CLUSTER' until the next run without AGENTCELL_KIND_ADMIN."
         warn "A privileged pod can escape into the agentcell VM and reach every PROJECT_DIR and the state folder."
+        warn "Network rules (HOST_ACCESS too) are NOT guaranteed now: stop kubectl proxy, port-forward and tunnels on your Mac."
     else
         kind_node_kubectl delete clusterrolebinding agentcell-cluster-admin --ignore-not-found >/dev/null
     fi
@@ -276,18 +295,24 @@ EOF
 # Отдельный файл на кластер, чтобы параллельные сессии с разными кластерами не
 # перезаписывали друг друга.
 kind_write_kubeconfig() {
-    local token ca_data kube_dir
+    local token ca_data kube_dir kube_file tmp
     token="$(kind_node_kubectl create token "$KIND_SA" -n "$KIND_NAMESPACE" --duration="$KIND_TOKEN_TTL")"
     # base64 без переносов строк одинаково на macOS и Linux.
     ca_data="$(dkr exec "$KIND_NODE" cat /etc/kubernetes/pki/ca.crt | base64 | tr -d '\n')"
 
+    # Хранилище доступно агенту на запись, а пишем мы в него с вашими правами. Если агент
+    # подменил папку или файл ссылкой на ваш файл (например, ~/.kube/config), писать по ней
+    # нельзя.
     kube_dir="$STATE_REAL/.kube"
+    kube_file="$kube_dir/$KIND_KUBECONFIG_NAME"
+    [ ! -L "$kube_dir" ] || die "'$kube_dir' is a symbolic link, refusing to write there." \
+        "Something in the state folder replaced it. Remove it: rm '$kube_dir'"
+    [ ! -d "$kube_file" ] || die "'$kube_file' is a folder, expected a file. Remove it."
     mkdir -p "$kube_dir"
     chmod 700 "$kube_dir"
-    # umask 077 в подоболочке: файл с токеном сразу создаётся с правами 600.
-    (
-        umask 077
-        cat > "$kube_dir/$KIND_KUBECONFIG_NAME" <<EOF
+    # mktemp создаёт новый файл с правами 600, а mv заменяет саму ссылку, не идя по ней.
+    tmp="$(mktemp "$kube_dir/.kubeconfig.XXXXXX")"
+    cat > "$tmp" <<EOF
 apiVersion: v1
 kind: Config
 clusters:
@@ -307,5 +332,5 @@ contexts:
     namespace: $KIND_NAMESPACE
 current-context: kind-$KIND_CLUSTER
 EOF
-    )
+    mv -f "$tmp" "$kube_file"
 }
