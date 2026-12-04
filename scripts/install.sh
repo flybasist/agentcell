@@ -5,10 +5,11 @@
 # Что делает по шагам:
 #   1. проверяет окружение (macOS, Colima, Docker CLI и то, что им может мешать);
 #   2. только macOS: если в конфиге ещё нет папок проектов, спрашивает их и создаёт конфиг;
-#   3. ставит или убирает выбранные плагины (~/.config/agentcell/plugins/<имя>/); только
-#      macOS: создаёт или запускает собственную VM Colima (профиль agentcell);
+#   3. только macOS: создаёт, запускает или перенастраивает собственную VM Colima
+#      (профиль agentcell);
 #   4. собирает Docker-образ (внутри Claude Code и то, что нужно установленным плагинам);
-#   5. копирует команду agentcell в BIN_DIR и записывает, что и куда поставлено
+#   5. ставит или убирает выбранные плагины (~/.config/agentcell/plugins/<имя>/), копирует
+#      команду agentcell в BIN_DIR и записывает, что и куда поставлено
 #      (~/.config/agentcell/install-record, его читает scripts/uninstall.sh);
 #   6. только macOS: находит образ agentcell от v0.1.0 в других docker-контекстах и
 #      предлагает его удалить.
@@ -289,13 +290,14 @@ write_config() {
     mkdir -p "$CONFIG_DIR"
     {
         cat <<'EOF'
-# Конфиг agentcell (только macOS). Формат: КЛЮЧ=значение, без пробелов вокруг "=" и
-# без кавычек. Строки с # — комментарии. После изменения выполните: agentcell --vm-apply
+# Конфиг agentcell. Формат: КЛЮЧ=значение, без пробелов вокруг "=" и без кавычек. Строки
+# с # — комментарии. После изменения папок или ресурсов VM выполните: agentcell --vm-apply
+# Сетевые настройки применяются сами при следующем запуске.
 
 # Папки, в которых лежат ваши проекты. Только их (и хранилище agentcell) видит VM
 # agentcell, и только внутри них можно запускать agentcell. По строке на папку.
-# Нельзя: домашнюю папку целиком, а также ~/.ssh, ~/.kube, ~/.aws, ~/.gnupg, ~/.docker,
-# ~/.config, ~/Library и папки, которые их содержат.
+# Нельзя: домашнюю папку и /, а также ~/.ssh, ~/.kube, ~/.aws, ~/.gnupg, ~/.docker,
+# ~/.config, ~/Library и папки, которые их содержат (см. ALLOW_WIDE_DIR ниже).
 EOF
         for dir in "$@"; do
             echo "PROJECT_DIR=$dir"
@@ -307,9 +309,31 @@ VM_CPU=4
 VM_MEMORY=$memory
 VM_DISK=60
 
-# Доступ контейнеров к сервисам, которые слушают localhost вашего Мака (локальные базы, панели,
-# dev-серверы): 0 — оставить как есть, 1 — закрыть правилом межсетевого экрана в VM.
-BLOCK_HOST_ACCESS=0
+# --- Сеть контейнеров (описание: docs/SECURITY.md) ------------------------------------------
+
+# Сервисы, которые слушают localhost вашего Мака (локальные базы, dev-серверы, а также
+# kubectl proxy, port-forward и ssh-туннели): none — закрыты, all — открыты все,
+# или список портов через запятую, например 5432,8080.
+HOST_ACCESS=none
+
+# blacklist — открыто всё, кроме адресов из NET_DENY.
+# whitelist — закрыто всё, кроме адресов Claude (встроены в agentcell), DNS и NET_ALLOW.
+#             npm install, git clone и скачивание образов подами не работают без NET_ALLOW.
+NET_MODE=blacklist
+
+# Куда контейнерам нельзя никогда (в обоих режимах). Адреса и подсети IPv4, по строке
+# на значение или через запятую. Доменные имена не поддерживаются.
+#NET_DENY=192.0.2.10
+#NET_DENY=198.51.100.0/24
+
+# Только для whitelist: что открыть дополнительно.
+#NET_ALLOW=10.20.0.0/16
+
+# --- На свой риск ---------------------------------------------------------------------------
+
+# True разрешает домашнюю папку, / и другие «широкие» папки. Агент тогда видит ваши ключи
+# и может изменить настройки agentcell: никакие ограничения не гарантируются.
+ALLOW_WIDE_DIR=False
 EOF
     } > "$CONFIG_FILE"
 }
@@ -326,6 +350,47 @@ is_v010_launcher() {
     [ -f "$1" ] \
         && grep -qF 'IMAGE="${AGENTCELL_IMAGE:-agentcell}"' "$1" \
         && ! grep -qF 'VM_PROFILE=' "$1"
+}
+
+# Успех, если установленная команда — agentcell старше v0.3.0 (в ней нет настройки HOST_ACCESS).
+is_before_030_launcher() {
+    [ -f "$1" ] \
+        && grep -qF 'IMAGE="${AGENTCELL_IMAGE:-agentcell}"' "$1" \
+        && ! grep -q '^HOST_ACCESS=' "$1"
+}
+
+# Что меняется в поведении при обновлении с v0.1.0 и v0.2.x. Новая установка ведёт себя так же.
+print_changes_030() {
+    echo ""
+    warn "Behaviour changed in v0.3.0 (details: docs/QUICKSTART.md, section about updating):"
+    if [ "$PLATFORM" = "macos" ]; then
+        echo "      - Containers can no longer reach services on your Mac (localhost)."
+        echo "        To allow them, set HOST_ACCESS=all or HOST_ACCESS=<ports> in $CONFIG_FILE"
+        echo "      - BLOCK_HOST_ACCESS is not used any more (the installer comments it out)."
+        echo "      - The kind plugin: AGENTCELL_KIND_ADMIN=1 needs ALLOW_ADMIN=True in its config."
+    else
+        echo "      - AGENTCELL_ALLOW_ANY_DIR is ignored; use ALLOW_WIDE_DIR=True in $CONFIG_FILE"
+    fi
+    echo "      - Folders that contain your keys (~/.ssh, ~/.kube, ...) are refused unless"
+    echo "        ALLOW_WIDE_DIR=True is set in $CONFIG_FILE"
+}
+
+# Настройка BLOCK_HOST_ACCESS из v0.2.x больше не действует: комментируем её, чтобы
+# agentcell не предупреждал о ней при каждом запуске. Остальные строки не меняются.
+retire_block_host_access() {
+    local tmp
+    [ -f "$CONFIG_FILE" ] && grep -qE '^[[:space:]]*BLOCK_HOST_ACCESS=' "$CONFIG_FILE" || return 0
+    tmp="$(mktemp)"
+    awk '/^[[:space:]]*BLOCK_HOST_ACCESS=/ {
+            print "# Не действует с v0.3.0, вместо неё HOST_ACCESS (docs/SECURITY.md)."
+            print "#" $0
+            next
+        }
+        { print }' "$CONFIG_FILE" > "$tmp"
+    # cat, а не mv: у конфига остаются прежние права, а ссылка остаётся ссылкой.
+    cat "$tmp" > "$CONFIG_FILE"
+    rm -f "$tmp"
+    info "Commented out BLOCK_HOST_ACCESS in $CONFIG_FILE (not used since v0.3.0)"
 }
 
 # Проверяет конфиг той же логикой, что и запуск agentcell. При ошибке печатает её.
@@ -522,6 +587,10 @@ fi
 
 # Что за установка перед нами: впервые, обновление с v0.1.0 или обновление v0.2.x.
 UPGRADE_FROM_010=0
+UPGRADE_FROM_OLD=0
+if is_before_030_launcher "$BIN_DIR/agentcell"; then
+    UPGRADE_FROM_OLD=1
+fi
 if [ "$PLATFORM" = "macos" ] && is_v010_launcher "$BIN_DIR/agentcell"; then
     UPGRADE_FROM_010=1
     info "Found agentcell v0.1.0: upgrading. Your login and settings are kept."
@@ -544,37 +613,16 @@ if [ "$PLATFORM" = "macos" ]; then
     fi
 fi
 
-# --- Плагины: установка и удаление -------------------------------------------------------
-
-for name in $WITHOUT; do
-    if [ -d "$PLUGINS_DIR/$name" ]; then
-        rm -rf "${PLUGINS_DIR:?}/$name"
-        echo "OK: Plugin '$name' removed (its settings are removed too)"
-    else
-        warn "Plugin '$name' is not installed, nothing to remove"
-    fi
-done
-
-for name in $FINAL; do
-    if [ -f "$PLUGINS_SRC/$name/plugin.sh" ]; then
-        mkdir -p "$PLUGINS_DIR/$name"
-        install -m 644 "$PLUGINS_SRC/$name/plugin.sh" "$PLUGINS_DIR/$name/plugin.sh"
-        install -m 644 "$PLUGINS_SRC/$name/plugin.conf" "$PLUGINS_DIR/$name/plugin.conf"
-        # Настройки пользователя не перезаписываем: берём пример только при первой установке.
-        if [ ! -f "$PLUGINS_DIR/$name/config" ] && [ -f "$PLUGINS_SRC/$name/config.example" ]; then
-            install -m 644 "$PLUGINS_SRC/$name/config.example" "$PLUGINS_DIR/$name/config"
-        fi
-        echo "OK: Plugin '$name' installed: $(manifest_get "$PLUGINS_SRC/$name/plugin.conf" SUMMARY)"
-    else
-        warn "Plugin '$name' is not in this repository, left as it is"
-    fi
-done
-
 # --- VM ------------------------------------------------------------------------------------
 
 if [ "$PLATFORM" = "macos" ]; then
     # VM создаёт и проверяет сам скрипт запуска из репозитория: логика VM живёт в одном месте.
-    "$LAUNCHER_SRC" --vm-apply
+    # Это первый шаг, который может не получиться из-за работающих сессий, поэтому он идёт
+    # раньше замены плагинов и команды: при неудаче остаётся прежняя установка целиком.
+    "$LAUNCHER_SRC" --vm-apply \
+        || die "agentcell is NOT updated." \
+            "Fix the problem above (for example, finish running agentcell sessions)" \
+            "and run ./scripts/install.sh again."
     DOCKER_CMD=(docker --context "$DOCKER_CONTEXT_NAME")
 else
     DOCKER_CMD=(docker)
@@ -613,7 +661,7 @@ if [ -n "${KUBECTL_VERSION:-}" ]; then
 fi
 # Что нужно образу для установленных плагинов (поле IMAGE_ARGS манифеста: КЛЮЧ=значение).
 for name in $FINAL; do
-    for arg in $(manifest_get "$PLUGINS_DIR/$name/plugin.conf" IMAGE_ARGS); do
+    for arg in $(manifest_get "$(plugin_manifest "$name")" IMAGE_ARGS); do
         BUILD_ARGS+=(--build-arg "$arg")
     done
 done
@@ -622,11 +670,41 @@ info "Plugins in the image: ${FINAL:-none}"
 info "Building image '$IMAGE' (fresh install, no cache)..."
 "${DOCKER_CMD[@]}" "${BUILD_ARGS[@]}" -t "$IMAGE" - < "$ROOT_DIR/Dockerfile"
 
+# --- Плагины: установка и удаление -------------------------------------------------------
+# После сборки образа и вместе с командой agentcell: плагины и команда должны быть одной версии.
+
+for name in $WITHOUT; do
+    if [ -d "$PLUGINS_DIR/$name" ]; then
+        rm -rf "${PLUGINS_DIR:?}/$name"
+        echo "OK: Plugin '$name' removed (its settings are removed too)"
+    else
+        warn "Plugin '$name' is not installed, nothing to remove"
+    fi
+done
+
+for name in $FINAL; do
+    if [ -f "$PLUGINS_SRC/$name/plugin.sh" ]; then
+        mkdir -p "$PLUGINS_DIR/$name"
+        install -m 644 "$PLUGINS_SRC/$name/plugin.sh" "$PLUGINS_DIR/$name/plugin.sh"
+        install -m 644 "$PLUGINS_SRC/$name/plugin.conf" "$PLUGINS_DIR/$name/plugin.conf"
+        # Настройки пользователя не перезаписываем: берём пример только при первой установке.
+        if [ ! -f "$PLUGINS_DIR/$name/config" ] && [ -f "$PLUGINS_SRC/$name/config.example" ]; then
+            install -m 644 "$PLUGINS_SRC/$name/config.example" "$PLUGINS_DIR/$name/config"
+        fi
+        echo "OK: Plugin '$name' installed: $(manifest_get "$PLUGINS_SRC/$name/plugin.conf" SUMMARY)"
+    else
+        warn "Plugin '$name' is not in this repository, left as it is"
+    fi
+done
+
 # --- Команда agentcell ----------------------------------------------------------------------
 
 mkdir -p "$BIN_DIR" "$CONFIG_DIR"
 install -m 755 "$LAUNCHER_SRC" "$BIN_DIR/agentcell"
 echo "OK: Launcher installed to $BIN_DIR/agentcell"
+if [ "$PLATFORM" = "macos" ]; then
+    retire_block_host_access
+fi
 
 # Запись для scripts/uninstall.sh: куда поставлены команда и хранилище (их можно
 # переопределить переменными, и без записи удаление искало бы только пути по умолчанию).
@@ -657,6 +735,10 @@ case ":$PATH:" in
         echo "      echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.zshrc   (bash: ~/.bashrc)"
         ;;
 esac
+
+if [ "$UPGRADE_FROM_OLD" = "1" ]; then
+    print_changes_030
+fi
 
 echo ""
 echo "Done. cd into a project folder and run: agentcell"

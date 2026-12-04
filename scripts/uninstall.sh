@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Удаление agentcell любой версии (v0.1.0, v0.2.x).
+# Удаление agentcell любой версии.
 #
 # Удаляется только то, что поставил сам agentcell и что можно опознать наверняка:
 #   - macOS: VM Colima с профилем agentcell (вместе с образом, кластерами kind внутри и диском
@@ -8,7 +8,8 @@
 #   - папка ~/.config/agentcell (конфиг, плагины, служебные файлы, хранилище);
 #   - образ agentcell в docker-контекстах вне VM (на macOS — от v0.1.0, на Linux — текущий),
 #     только если это наш образ (точка входа claude).
-# Не трогается никогда: пакеты Homebrew, строка PATH в ~/.zshrc, ~/.kube, другие профили
+# Не трогается никогда: ваши папки проектов, пакеты Homebrew, строка PATH в ~/.zshrc,
+# ~/.kube, другие профили
 # Colima, кластеры kind вне VM agentcell, папка репозитория, хранилище вне ~/.config/agentcell
 # (AGENTCELL_STATE). О них и о том, что не удалось проверить, скрипт только напоминает.
 #
@@ -294,6 +295,7 @@ fi
 
 echo
 echo "Kept (not installed by agentcell, or not certain):"
+echo "  - your project folders and everything in them"
 if [ "$PLATFORM" = "macos" ]; then
     echo "  - Homebrew packages (colima, docker, kind), the PATH line in ~/.zshrc, ~/.kube,"
     echo "    other Colima profiles, kind clusters outside the agentcell VM, this repository"

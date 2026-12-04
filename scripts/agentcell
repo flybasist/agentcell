@@ -17,19 +17,20 @@
 # Настройки через переменные окружения:
 #   AGENTCELL_IMAGE            имя Docker-образа (по умолчанию agentcell)
 #   AGENTCELL_STATE            папка хранилища на хосте (по умолчанию ~/.config/agentcell/state)
-#   AGENTCELL_ALLOW_ANY_DIR=1  только Linux: разрешить запуск из домашней папки и из корня (/)
 #
 # Плагины (необязательно): ставятся командой scripts/install.sh --with <имя> и включаются
 # в сессии своими переменными AGENTCELL_<ПЛАГИН>_* (например, AGENTCELL_KIND_CLUSTER).
 # Описание: docs/PLUGINS.md.
 #
-# На macOS папки проектов и ресурсы VM задаются в ~/.config/agentcell/config
-# (его создаёт scripts/install.sh, спросив папки проектов).
+# Конфиг ~/.config/agentcell/config: на macOS — папки проектов, ресурсы VM и сетевые
+# ограничения (его создаёт scripts/install.sh, спросив папки проектов); на Linux —
+# необязателен и нужен только для ALLOW_WIDE_DIR.
 set -euo pipefail
 
 OS="$(uname -s)"
 IMAGE="${AGENTCELL_IMAGE:-agentcell}"
 CONFIG_DIR="$HOME/.config/agentcell"
+CONFIG_FILE="$CONFIG_DIR/config"
 STATE_DIR="${AGENTCELL_STATE:-$CONFIG_DIR/state}"
 PLUGINS_DIR="$CONFIG_DIR/plugins"   # установленные плагины (см. раздел «Плагины»)
 PLUGIN_NAMES=""                     # имена загруженных плагинов через пробел
@@ -42,13 +43,11 @@ CELL_HOME="/home/agent"     # сюда монтируется хранилище
 
 VM_PROFILE="agentcell"                     # имя профиля Colima
 DOCKER_CONTEXT_NAME="colima-$VM_PROFILE"   # docker-контекст, который Colima создаёт для профиля
-CONFIG_FILE="$CONFIG_DIR/config"           # конфиг: папки проектов и ресурсы VM
 VM_APPLIED_FILE="$CONFIG_DIR/vm-applied"   # с какими настройками VM запущена последний раз
 VM_LOCK_DIR="$CONFIG_DIR/vm.lock"          # замок на время старта VM (см. vm_lock)
 
-# Папки домашнего каталога, которые никогда не должны попасть в VM: ключи, доступы к
-# кластерам и облакам, настройки Docker и самих VM. Library есть в домашней папке любого
-# Мака, по ней же скрипт проверяет, что домашняя папка в VM не видна.
+# Папки домашнего каталога, которые по умолчанию не должны попасть ни в VM, ни в контейнер:
+# ключи, доступы к кластерам и облакам, настройки Docker и самих VM.
 SENSITIVE_NAMES=".ssh .kube .aws .gnupg .docker .config .colima .lima Library"
 
 # Значения из конфига (заполняет load_config). Здесь — значения по умолчанию.
@@ -57,7 +56,16 @@ PROJECT_DIR_COUNT=0    # их число (пустой массив в bash 3.2 
 VM_CPU=4               # процессоров у VM
 VM_MEMORY=6            # памяти у VM, ГиБ
 VM_DISK=60             # диск VM, ГиБ (можно только увеличивать)
-BLOCK_HOST_ACCESS=0    # 1 — закрыть контейнерам доступ к сервисам на localhost Мака
+ALLOW_WIDE_DIR=0       # 1 (в конфиге True) — разрешить «широкие» папки: домашнюю, / и т.п.
+NET_MODE=blacklist     # blacklist — открыто всё, кроме NET_DENY; whitelist — закрыто всё лишнее
+NET_DENY=""            # адреса и подсети IPv4 через пробел, куда контейнерам нельзя
+NET_ALLOW=""           # whitelist: что открыть дополнительно
+HOST_ACCESS=none       # сервисы на localhost Мака: none, all или порты через запятую
+NET_KEYS_SET=""        # какие сетевые ключи есть в конфиге (на Linux они не поддерживаются)
+
+# Адреса Anthropic, без которых Claude Code не работает; в режиме whitelist открыты всегда.
+# Источник: https://platform.claude.com/docs/en/api/ip-addresses (проверено 2026-12-04).
+CLAUDE_NETS="160.79.104.0/23 153.61.224.0/22"
 
 # --- Общие функции ---------------------------------------------------------------
 
@@ -111,15 +119,90 @@ is_inside() {
     return 1
 }
 
-# Путь в нижнем регистре. Файловая система Мака по умолчанию не различает регистр
-# (~/.SSH — та же папка, что и ~/.ssh), поэтому «секретные» папки сравниваем без учёта регистра.
-lower() {
-    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+# Успех, если папка $1 — это папка $2 или лежит внутри неё. Сравниваются не строки, а сами
+# папки (оператор -ef: то же устройство и тот же номер inode), поэтому другой регистр букв
+# (~/.SSH), символические ссылки и второе имя диска на macOS (/System/Volumes/Data/Users)
+# проверку не обманывают.
+lies_inside() {
+    local path="$1"
+    while true; do
+        if [ "$path" -ef "$2" ]; then
+            return 0
+        fi
+        if [ "$path" = "/" ] || [ "$path" = "." ]; then
+            return 1
+        fi
+        path="$(dirname "$path")"
+    done
 }
 
-# То же, что is_inside, но без учёта регистра.
-is_inside_nocase() {
-    is_inside "$(lower "$1")" "$(lower "$2")"
+# Успех, если внутри папки $1 есть $2 (или это она сама). Пробуем приписать к $1 всё более
+# короткие «хвосты» пути $2: для /System/Volumes/Data и /Users/ann подойдёт хвост Users/ann.
+# Путь через символическую ссылку не считается: ссылка внутри проекта не делает цель его частью.
+dir_contains() {
+    local dir="${1%/}" target="$2" suffix part path through_link
+    if [ "$1" -ef "$target" ]; then
+        return 0
+    fi
+    suffix="${target#/}"
+    while [ -n "$suffix" ]; do
+        if [ "$dir/$suffix" -ef "$target" ]; then
+            through_link=0
+            path="$dir"
+            part="$suffix"
+            while [ -n "$part" ]; do
+                path="$path/${part%%/*}"
+                if [ -L "$path" ]; then
+                    through_link=1
+                fi
+                case "$part" in
+                    */*) part="${part#*/}" ;;
+                    *) part="" ;;
+                esac
+            done
+            if [ "$through_link" = "0" ]; then
+                return 0
+            fi
+        fi
+        case "$suffix" in
+            */*) suffix="${suffix#*/}" ;;
+            *) suffix="" ;;
+        esac
+    done
+    return 1
+}
+
+# Печатает, почему папка $1 «слишком широкая», или ничего, если с ней всё в порядке.
+wide_reason() {
+    local dir="$1" name secret sock
+    if [ "$dir" -ef / ]; then
+        echo "it is the root of the file system"
+        return 0
+    fi
+    if dir_contains "$dir" "$HOME_DIR"; then
+        echo "it is or contains your home folder"
+        return 0
+    fi
+    for name in $SENSITIVE_NAMES; do
+        [ -d "$HOME_DIR/$name" ] || continue
+        secret="$(real_dir "$HOME_DIR/$name")"
+        [ -n "$secret" ] || continue
+        if dir_contains "$dir" "$secret" || lies_inside "$dir" "$secret"; then
+            echo "it overlaps '$HOME_DIR/$name' (keys and credentials)"
+            return 0
+        fi
+    done
+    # Linux без VM: сокет Docker в контейнере — это полный доступ к компьютеру.
+    if ! is_mac; then
+        for sock in /run/docker.sock /var/run/docker.sock ${XDG_RUNTIME_DIR:+"$XDG_RUNTIME_DIR/docker.sock"}; do
+            [ -S "$sock" ] || continue
+            if dir_contains "$dir" "$(real_dir "$(dirname "$sock")")/$(basename "$sock")"; then
+                echo "it contains the Docker socket $sock"
+                return 0
+            fi
+        done
+    fi
+    return 0
 }
 
 # Успех, если папки пересекаются так, как это понимает Colima: она сравнивает пути как
@@ -136,34 +219,83 @@ mounts_overlap() {
 
 # --- Конфиг (macOS) ----------------------------------------------------------------
 
-# Проверяет папку, которая будет смонтирована в VM: она не должна быть слишком
-# широкой и не должна содержать секреты домашней папки.
-check_vm_mount() {
-    local dir="$1" name
-    if [ "$dir" = "/" ] || [ "$dir" = "$HOME_PARENT" ] || [ "$dir" = "$HOME_DIR" ]; then
-        die "Folder '$dir' is too wide to be mounted into the agentcell VM."
+# Отказывает, если папка слишком широкая и это не разрешено ключом ALLOW_WIDE_DIR.
+# $1 — как назвать папку в сообщении, $2 — путь.
+check_wide_dir() {
+    local what="$1" dir="$2" reason
+    reason="$(wide_reason "$dir")"
+    [ -n "$reason" ] || return 0
+    if [ "$ALLOW_WIDE_DIR" != "1" ]; then
+        die "$what '$dir' is too wide: $reason." \
+            "cd into a project folder, or, at your own risk, set ALLOW_WIDE_DIR=True in $CONFIG_FILE"
     fi
-    for name in $SENSITIVE_NAMES; do
-        if is_inside_nocase "$HOME_DIR/$name" "$dir"; then
-            die "Folder '$dir' is or contains '$HOME_DIR/$name', which must never be mounted into the VM."
-        fi
-    done
+    warn "ALLOW_WIDE_DIR=True: $what '$dir' is allowed although $reason."
+    warn "The agent can reach your keys and change agentcell itself: NOTHING is guaranteed in this mode."
 }
 
-# Папка проекта дополнительно не должна лежать внутри секретных папок.
-check_project_dir() {
-    local dir="$1" name
-    check_vm_mount "$dir"
+# Хранилище видно агенту на запись. Поэтому в нём не должно быть домашней папки и ключей,
+# а в ~/.config/agentcell годится только подпапка state: иначе агент переписал бы конфиг или
+# плагины, которые выполняются на вашем компьютере. ALLOW_WIDE_DIR на это не влияет.
+check_state_dir() {
+    local name secret own="$CONFIG_DIR/state"
+    if dir_contains "$STATE_REAL" "$HOME_DIR"; then
+        die "AGENTCELL_STATE ($STATE_REAL) must not contain your home folder."
+    fi
     for name in $SENSITIVE_NAMES; do
-        if is_inside_nocase "$dir" "$HOME_DIR/$name"; then
-            die "PROJECT_DIR '$dir' is inside '$HOME_DIR/$name', which must never be mounted into the VM."
+        [ -d "$HOME_DIR/$name" ] || continue
+        secret="$(real_dir "$HOME_DIR/$name")"
+        [ -n "$secret" ] || continue
+        if dir_contains "$STATE_REAL" "$secret"; then
+            die "AGENTCELL_STATE ($STATE_REAL) must not contain '$HOME_DIR/$name'."
+        fi
+        # Внутри ~/.config и ~/Library хранилище лежать может, внутри папок с ключами — нет.
+        case "$name" in
+            .config|Library) ;;
+            *)
+                if lies_inside "$STATE_REAL" "$secret"; then
+                    die "AGENTCELL_STATE ($STATE_REAL) must not be inside '$HOME_DIR/$name'."
+                fi
+                ;;
+        esac
+    done
+    if [ -d "$CONFIG_DIR" ] && ! lies_inside "$STATE_REAL" "$own"; then
+        if lies_inside "$STATE_REAL" "$CONFIG_DIR" || dir_contains "$STATE_REAL" "$(real_dir "$CONFIG_DIR")"; then
+            die "AGENTCELL_STATE ($STATE_REAL) must not overlap $CONFIG_DIR (only $own is allowed there)."
+        fi
+    fi
+}
+
+# Успех, если одна из папок проектов уже включает хранилище (возможно только при
+# ALLOW_WIDE_DIR=True): тогда отдельно его монтировать нельзя и не нужно.
+state_inside_project_dirs() {
+    local dir
+    for dir in "${PROJECT_DIRS[@]}"; do
+        if is_inside "$STATE_REAL" "$dir"; then
+            return 0
         fi
     done
+    return 1
+}
+
+# Папки, которые монтируются в VM, по одной в строке.
+vm_mount_list() {
+    local dir
+    for dir in "${PROJECT_DIRS[@]}"; do
+        echo "$dir"
+    done
+    if ! state_inside_project_dirs; then
+        echo "$STATE_REAL"
+    fi
 }
 
 # Папки из конфига и хранилище не должны пересекаться: Colima такой набор не примет.
 check_no_overlap() {
-    local all=("${PROJECT_DIRS[@]}" "$STATE_REAL")
+    local all=() dir
+    while IFS= read -r dir; do
+        all+=("$dir")
+    done <<EOF
+$(vm_mount_list)
+EOF
     local count=${#all[@]} i j
     i=0
     while [ "$i" -lt "$count" ]; do
@@ -186,12 +318,52 @@ check_number() {
     esac
 }
 
+# True/False из конфига ($1 — ключ, $2 — значение, $3 — файл, если это не основной конфиг).
+# Регистр букв не важен. Всё непонятное означает False (запрещено). Печатает 1 или 0.
+parse_bool() {
+    case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
+        true) echo 1 ;;
+        false|'') echo 0 ;;
+        *)
+            warn "$1 must be True or False, got '$2' in ${3:-$CONFIG_FILE}. Using False."
+            echo 0
+            ;;
+    esac
+}
+
+# Адрес IPv4 (192.0.2.10) или подсеть (192.0.2.0/24).
+check_ipv4() {
+    local pattern='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$'
+    local i ok=1
+    if [[ "$2" =~ $pattern ]]; then
+        for i in 1 2 3 4; do
+            # Ведущий ноль запрещён: iptables может прочитать 010 как восьмеричное 8.
+            case "${BASH_REMATCH[$i]}" in
+                0?*) ok=0 ;;
+            esac
+            [ "$((10#${BASH_REMATCH[$i]}))" -le 255 ] || ok=0
+        done
+        if [ -n "${BASH_REMATCH[6]}" ]; then
+            [ "$((10#${BASH_REMATCH[6]}))" -le 32 ] || ok=0
+        fi
+    else
+        ok=0
+    fi
+    [ "$ok" = "1" ] || die "$1 must be an IPv4 address or subnet (like 10.0.0.5 or 10.0.0.0/24), got '$2' in $CONFIG_FILE" \
+        "Domain names and IPv6 are not supported."
+}
+
 # Читает конфиг: строки КЛЮЧ=значение, пустые строки и строки с # пропускаются.
 # Файл не выполняется как скрипт (не source), поэтому код в нём не сработает.
+# На Linux конфиг необязателен.
 load_config() {
-    local line key value dir
-    [ -f "$CONFIG_FILE" ] || die "Config not found: $CONFIG_FILE" \
-        "Run scripts/install.sh from the repository: it asks for your project folders and creates the config."
+    local line key value dir item
+    local raw_dirs=""
+    if [ ! -f "$CONFIG_FILE" ]; then
+        is_mac || return 0
+        die "Config not found: $CONFIG_FILE" \
+            "Run scripts/install.sh from the repository: it asks for your project folders and creates the config."
+    fi
 
     while IFS= read -r line || [ -n "$line" ]; do
         # Убираем пробелы по краям и возврат каретки (если файл сохранён с Windows-переводами строк).
@@ -206,33 +378,96 @@ load_config() {
         [ "$key" != "$line" ] || die "Bad line in $CONFIG_FILE: '$line' (expected KEY=value)"
 
         case "$key" in
-            PROJECT_DIR)
-                # ~ или ~/ в начале пути заменяем на домашнюю папку.
-                case "$value" in
-                    '~') value="$HOME" ;;
-                    '~/'*) value="$HOME/${value#\~/}" ;;
-                esac
-                case "$value" in
-                    /*) ;;
-                    *) die "PROJECT_DIR must be an absolute path, got '$value' in $CONFIG_FILE" ;;
-                esac
-                # Двоеточие Colima считает разделителем в описании монтирования.
-                case "$value" in
-                    *:*) die "PROJECT_DIR must not contain ':', got '$value' in $CONFIG_FILE" ;;
-                esac
-                dir="$(real_dir "$value")"
-                [ -n "$dir" ] || die "PROJECT_DIR does not exist: '$value' in $CONFIG_FILE"
-                check_project_dir "$dir"
-                PROJECT_DIRS+=("$dir")
-                PROJECT_DIR_COUNT=$((PROJECT_DIR_COUNT + 1))
-                ;;
+            # Папки проверяются после чтения всего файла: ALLOW_WIDE_DIR может стоять ниже.
+            PROJECT_DIR) raw_dirs="$raw_dirs$value"$'\n' ;;
             VM_CPU) VM_CPU="$value" ;;
             VM_MEMORY) VM_MEMORY="$value" ;;
             VM_DISK) VM_DISK="$value" ;;
-            BLOCK_HOST_ACCESS) BLOCK_HOST_ACCESS="$value" ;;
+            ALLOW_WIDE_DIR) ALLOW_WIDE_DIR="$(parse_bool "$key" "$value")" ;;
+            NET_MODE)
+                NET_MODE="$value"
+                NET_KEYS_SET="$NET_KEYS_SET $key"
+                ;;
+            NET_DENY|NET_ALLOW)
+                # В одной строке можно перечислить несколько значений через запятую или пробел,
+                # и сама строка может повторяться.
+                for item in $(printf '%s' "$value" | tr ',' ' '); do
+                    check_ipv4 "$key" "$item"
+                    eval "$key=\"\$$key \$item\""
+                done
+                NET_KEYS_SET="$NET_KEYS_SET $key"
+                ;;
+            HOST_ACCESS)
+                case " $NET_KEYS_SET " in
+                    *" HOST_ACCESS "*) die "HOST_ACCESS is set twice in $CONFIG_FILE" \
+                        "List all ports in one line: HOST_ACCESS=5432,8080" ;;
+                esac
+                # Порты можно перечислить через запятую или пробел: приводим к запятым.
+                HOST_ACCESS="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]' | tr ',' ' ' \
+                    | awk '{ $1 = $1; print }' | tr ' ' ',')"
+                NET_KEYS_SET="$NET_KEYS_SET $key"
+                ;;
+            BLOCK_HOST_ACCESS)
+                warn "BLOCK_HOST_ACCESS is ignored since v0.3.0: access to your Mac is set by HOST_ACCESS (default: none)."
+                warn "Remove the BLOCK_HOST_ACCESS line from $CONFIG_FILE"
+                ;;
             *) die "Unknown setting '$key' in $CONFIG_FILE" ;;
         esac
     done < "$CONFIG_FILE"
+
+    case "$NET_MODE" in
+        blacklist|whitelist) ;;
+        *) die "NET_MODE must be blacklist or whitelist, got '$NET_MODE' in $CONFIG_FILE" ;;
+    esac
+    case "$HOST_ACCESS" in
+        none|all) ;;
+        *)
+            case "$HOST_ACCESS" in
+                ''|*[!0-9,]*) die "HOST_ACCESS must be none, all or a list of ports like 5432,8080, got '$HOST_ACCESS' in $CONFIG_FILE" ;;
+            esac
+            for item in $(printf '%s' "$HOST_ACCESS" | tr ',' ' '); do
+                [ "${#item}" -le 5 ] && [ "${item#0}" = "$item" ] && [ "$item" -le 65535 ] \
+                    || die "HOST_ACCESS has a bad port '$item' in $CONFIG_FILE"
+            done
+            ;;
+    esac
+
+    if [ "$NET_MODE" = "blacklist" ] && [ -n "$NET_ALLOW" ]; then
+        warn "NET_ALLOW is used only with NET_MODE=whitelist, it has no effect now."
+    fi
+
+    # Дальше — только то, что есть лишь на macOS.
+    if ! is_mac; then
+        [ -z "$NET_KEYS_SET" ] || die "Network settings are not supported on Linux yet:$NET_KEYS_SET" \
+            "Remove them from $CONFIG_FILE: agentcell does not restrict the network on Linux."
+        return 0
+    fi
+
+    while IFS= read -r value; do
+        [ -n "$value" ] || continue
+        # ~ или ~/ в начале пути заменяем на домашнюю папку.
+        case "$value" in
+            '~') value="$HOME" ;;
+            '~/'*) value="$HOME/${value#\~/}" ;;
+        esac
+        case "$value" in
+            /*) ;;
+            *) die "PROJECT_DIR must be an absolute path, got '$value' in $CONFIG_FILE" ;;
+        esac
+        # Двоеточие и запятую Colima считает разделителями в описании монтирования.
+        case "$value" in
+            *:*|*,*) die "PROJECT_DIR must not contain ':' or ',', got '$value' in $CONFIG_FILE" ;;
+        esac
+        dir="$(real_dir "$value")"
+        [ -n "$dir" ] || die "PROJECT_DIR does not exist: '$value' in $CONFIG_FILE"
+        # Корень диска Colima смонтировать не может, даже с ALLOW_WIDE_DIR.
+        [ "$dir" != "/" ] || die "PROJECT_DIR=/ is not supported on macOS. List the folders you need."
+        check_wide_dir PROJECT_DIR "$dir"
+        PROJECT_DIRS+=("$dir")
+        PROJECT_DIR_COUNT=$((PROJECT_DIR_COUNT + 1))
+    done <<EOF
+$raw_dirs
+EOF
 
     [ "$PROJECT_DIR_COUNT" -gt 0 ] || die "No PROJECT_DIR in $CONFIG_FILE." \
         "Add at least one line with a folder where your projects live, for example:" \
@@ -242,10 +477,6 @@ load_config() {
     check_number VM_CPU "$VM_CPU"
     check_number VM_MEMORY "$VM_MEMORY"
     check_number VM_DISK "$VM_DISK"
-    case "$BLOCK_HOST_ACCESS" in
-        0|1) ;;
-        *) die "BLOCK_HOST_ACCESS must be 0 or 1, got '$BLOCK_HOST_ACCESS' in $CONFIG_FILE" ;;
-    esac
 }
 
 # --- VM Colima (macOS) ------------------------------------------------------------
@@ -281,7 +512,6 @@ vm_fingerprint() {
     echo "VM_CPU=$VM_CPU"
     echo "VM_MEMORY=$VM_MEMORY"
     echo "VM_DISK=$VM_DISK"
-    echo "BLOCK_HOST_ACCESS=$BLOCK_HOST_ACCESS"
 }
 
 vm_config_applied() {
@@ -305,7 +535,7 @@ vm_lock() {
         fi
         waited=$((waited + 1))
         [ "$waited" -le 300 ] || die "Waited 5 minutes for another agentcell to start the VM." \
-            "If no other agentcell is running, remove the lock: rmdir $VM_LOCK_DIR"
+            "If no other agentcell is running, remove the lock: rm -rf $VM_LOCK_DIR"
         sleep 1
     done
     echo "$$" > "$VM_LOCK_DIR/pid"
@@ -317,26 +547,6 @@ vm_unlock() {
     trap - EXIT
 }
 
-# Закрывает контейнерам доступ к хосту: к сервисам, которые слушают localhost вашего Мака
-# (локальные базы, панели, dev-серверы). Lima отдаёт хост по адресу host.lima.internal
-# (обычно 192.168.5.2); правило в цепочке DOCKER-USER отклоняет любой трафик контейнеров
-# к этому адресу. Интернет и DNS не затрагиваются: у них другие адреса. Правило не
-# переживает перезапуск VM, поэтому его ставит vm_start после каждого старта.
-# Скрипт для VM передаётся одним аргументом: Lima экранирует аргументы `colima ssh`.
-vm_block_host_access() {
-    colima ssh --profile "$VM_PROFILE" -- sh -c '
-        set -e
-        set -- $(getent hosts host.lima.internal)
-        ip="$1"
-        [ -n "$ip" ]
-        sudo iptables -C DOCKER-USER -d "$ip" -j REJECT 2>/dev/null \
-            || sudo iptables -I DOCKER-USER -d "$ip" -j REJECT
-        sudo iptables -C DOCKER-USER -d "$ip" -j REJECT
-    ' sh </dev/null >/dev/null 2>&1 \
-        || die "Could not block container access to your Mac: the firewall rule in the agentcell VM failed." \
-            "Set BLOCK_HOST_ACCESS=0 in $CONFIG_FILE and run: agentcell --vm-apply"
-}
-
 # Стартует VM. Дополнительные аргументы уходят в colima start (монтирования, ресурсы);
 # без них Colima берёт настройки, сохранённые при прошлом старте.
 # --activate=false: не делать профиль активным docker-контекстом пользователя.
@@ -344,34 +554,146 @@ vm_start() {
     info "Starting the agentcell VM (Colima profile '$VM_PROFILE'). The first start takes a few minutes, later ones are faster..."
     colima_quiet start --profile "$VM_PROFILE" --activate=false "$@" \
         || die "Failed to start the agentcell VM. See the colima output above."
-    if [ "$BLOCK_HOST_ACCESS" = "1" ]; then
-        vm_block_host_access
-    fi
 }
 
-# Главная гарантия изоляции, проверенная по факту: домашняя папка Мака в VM не видна.
-# Library есть в домашней папке любого Мака и никогда не монтируется в VM.
-# Путь передаётся отдельным аргументом ($1): Lima экранирует каждый аргумент `colima ssh`
-# по отдельности, поэтому пробелы и кавычки в пути ничего не ломают.
+# Главная гарантия изоляции, проверенная по факту: в VM смонтированы только папки из
+# конфига и хранилище. Читаем список монтирований самой VM, поэтому замечаем и VM,
+# пересозданную или перезапущенную руками с другими папками. Точки /mnt/lima-* — служебные.
 # </dev/null обязателен: ssh забирает весь стандартный ввод, и данные из пайпа
 # (`cat файл | agentcell -p ...`) до claude бы не дошли.
-vm_check_home_hidden() {
-    local probe
-    probe="$(colima ssh --profile "$VM_PROFILE" -- \
-        sh -c 'if [ -d "$1/Library" ]; then echo VISIBLE; else echo HIDDEN; fi' sh "$HOME_DIR" \
-        </dev/null 2>/dev/null || true)"
-    case "$probe" in
-        *HIDDEN*) ;;
-        *VISIBLE*)
-            die "The agentcell VM can see your home folder ($HOME_DIR)." \
+vm_check_mounts() {
+    local mounted expected dir
+    mounted="$(colima ssh --profile "$VM_PROFILE" -- cat /proc/mounts </dev/null 2>/dev/null \
+        | awk '$3 == "virtiofs" { print $2 }' | sed 's/\\040/ /g' || true)"
+    [ -n "$mounted" ] || die "Could not check the agentcell VM mounts (colima ssh failed or no mounts)." \
+        "Try: agentcell --vm-stop, then run agentcell again."
+    expected="$(vm_mount_list)"
+    while IFS= read -r dir; do
+        case "$dir" in
+            /mnt/lima-*) continue ;;
+        esac
+        grep -qxF -- "$dir" <<<"$expected" \
+            || die "The agentcell VM sees a folder that is not in the config: $dir" \
                 "Recreate the VM: colima delete --profile $VM_PROFILE" \
                 "then run scripts/install.sh from the repository."
-            ;;
-        *)
-            die "Could not check the agentcell VM mounts (colima ssh failed)." \
-                "Try: agentcell --vm-stop, then run agentcell again."
-            ;;
-    esac
+    done <<EOF
+$mounted
+EOF
+}
+
+# --- Сетевые ограничения (macOS) --------------------------------------------------
+# Правила стоят в VM, а не в контейнере: у контейнера нет прав их менять. Через цепочку
+# DOCKER-USER идёт весь исходящий трафик контейнеров VM, в том числе узлов и подов kind.
+# Правила не переживают перезапуск VM, поэтому ставятся заново перед каждым запуском.
+
+# Успех, если сеть ограничена сильнее обычного: белый список или непустой чёрный.
+net_restricted() {
+    [ "$NET_MODE" = "whitelist" ] || [ -n "$NET_DENY" ]
+}
+
+# Печатает скрипт, который выполнится в VM от root. Цепочка AGENTCELL пересобирается
+# целиком одной операцией iptables-restore: в ней нет момента, когда правила наполовину.
+net_vm_script() {
+    local item
+    cat <<'EOF'
+set -e
+host_ip="$(getent hosts host.lima.internal | awk '{ print $1; exit }')"
+[ -n "$host_ip" ]
+resolvers="$(cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null \
+    | awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ { print $2 }' | sort -u)"
+{
+echo '*filter'
+echo ':AGENTCELL - [0:0]'
+EOF
+    # 1. Чёрный список — первым: он сильнее всего и обрывает даже уже открытые соединения.
+    for item in $NET_DENY; do
+        echo "echo '-A AGENTCELL -d $item -j REJECT'"
+    done
+    # 2. Ответы на уже разрешённые соединения и запросы к DNS-серверам VM.
+    cat <<'EOF'
+echo '-A AGENTCELL -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN'
+for dns in $resolvers; do
+    echo "-A AGENTCELL -d $dns -p udp --dport 53 -j RETURN"
+    echo "-A AGENTCELL -d $dns -p tcp --dport 53 -j RETURN"
+done
+EOF
+    # 3. Сервисы на localhost Мака: Lima отдаёт их по адресу host.lima.internal.
+    if [ "$HOST_ACCESS" = "all" ]; then
+        echo 'echo "-A AGENTCELL -d $host_ip -j RETURN"'
+    else
+        if [ "$HOST_ACCESS" != "none" ]; then
+            for item in $(printf '%s' "$HOST_ACCESS" | tr ',' ' '); do
+                echo "echo \"-A AGENTCELL -d \$host_ip -p tcp --dport $item -j RETURN\""
+            done
+        fi
+        echo 'echo "-A AGENTCELL -d $host_ip -j REJECT"'
+    fi
+    # 4. Белый список: контейнеры между собой, Claude, NET_ALLOW — остальное закрыто.
+    if [ "$NET_MODE" = "whitelist" ]; then
+        echo "echo '-A AGENTCELL -o docker0 -j RETURN'"
+        echo "echo '-A AGENTCELL -o br-+ -j RETURN'"
+        for item in $CLAUDE_NETS $NET_ALLOW; do
+            echo "echo '-A AGENTCELL -d $item -j RETURN'"
+        done
+        echo "echo '-A AGENTCELL -i docker0 -j REJECT'"
+        echo "echo '-A AGENTCELL -i br-+ -j REJECT'"
+    fi
+    cat <<'EOF'
+echo 'COMMIT'
+} | iptables-restore --noflush
+# Переход в нашу цепочку должен быть первым правилом DOCKER-USER.
+first="$(iptables -S DOCKER-USER | sed -n 2p)"
+[ "$first" = "-A DOCKER-USER -j AGENTCELL" ] || iptables -I DOCKER-USER 1 -j AGENTCELL
+[ "$(iptables -S DOCKER-USER | sed -n 2p)" = "-A DOCKER-USER -j AGENTCELL" ]
+# IPv6: списки заданы только для IPv4, поэтому при ограничениях весь исходящий IPv6
+# контейнеров закрывается, иначе он был бы обходом.
+{
+echo '*filter'
+echo ':AGENTCELL - [0:0]'
+EOF
+    if net_restricted; then
+        cat <<'EOF'
+echo '-A AGENTCELL -o docker0 -j RETURN'
+echo '-A AGENTCELL -o br-+ -j RETURN'
+echo '-A AGENTCELL -i docker0 -j REJECT'
+echo '-A AGENTCELL -i br-+ -j REJECT'
+EOF
+    fi
+    cat <<'EOF'
+echo 'COMMIT'
+} | ip6tables-restore --noflush
+first="$(ip6tables -S FORWARD | sed -n 2p)"
+[ "$first" = "-A FORWARD -j AGENTCELL" ] || ip6tables -I FORWARD 1 -j AGENTCELL
+[ "$(ip6tables -S FORWARD | sed -n 2p)" = "-A FORWARD -j AGENTCELL" ]
+# Docker при перезапуске ставит свои цепочки в FORWARD выше нашего перехода. DOCKER-USER он
+# не очищает и проверяет первой, поэтому переход нужен и там (если такая цепочка есть).
+if ip6tables -S DOCKER-USER >/dev/null 2>&1; then
+    first="$(ip6tables -S DOCKER-USER | sed -n 2p)"
+    [ "$first" = "-A DOCKER-USER -j AGENTCELL" ] || ip6tables -I DOCKER-USER 1 -j AGENTCELL
+    [ "$(ip6tables -S DOCKER-USER | sed -n 2p)" = "-A DOCKER-USER -j AGENTCELL" ]
+fi
+EOF
+}
+
+# Ставит правила в запущенной VM. Не получилось — отказ: без правил агент не запускается.
+net_apply() {
+    local output
+    output="$(net_vm_script | colima ssh --profile "$VM_PROFILE" -- sudo sh 2>&1)" \
+        || die "Could not set the network rules in the agentcell VM, so nothing is started." \
+            "$output" \
+            "Try: agentcell --vm-stop, then run agentcell again."
+}
+
+# Краткое описание сетевых настроек для --vm-status.
+net_describe() {
+    echo "Network mode: $NET_MODE"
+    if [ -n "$NET_DENY" ]; then
+        echo "  always blocked:$NET_DENY"
+    fi
+    if [ "$NET_MODE" = "whitelist" ]; then
+        echo "  open: Claude ($CLAUDE_NETS), DNS, containers in the VM${NET_ALLOW:+, and:$NET_ALLOW}"
+    fi
+    echo "Services on your Mac reachable from containers (HOST_ACCESS): $HOST_ACCESS"
 }
 
 # Перед обычным запуском: VM есть, настроена по конфигу и запущена.
@@ -385,7 +707,8 @@ vm_ensure_running() {
     if [ "$state" != "Running" ]; then
         vm_start
     fi
-    vm_check_home_hidden
+    vm_check_mounts
+    net_apply
 }
 
 agent_sessions_running() {
@@ -405,21 +728,23 @@ cmd_vm_apply() {
     local start_args=()
     state="$(profile_state "$VM_PROFILE")"
 
-    if vm_config_applied && [ "$state" = "Running" ]; then
-        info "The agentcell VM is running and matches the config"
-        return
-    fi
-    if vm_config_applied && [ "$state" = "Stopped" ]; then
-        vm_start
-        vm_check_home_hidden
-        info "The agentcell VM is running and matches the config"
-        return
+    # Сетевые настройки не требуют перезапуска VM: они просто применяются заново.
+    if vm_config_applied; then
+        if [ "$state" = "Stopped" ]; then
+            vm_start
+        fi
+        if [ "$state" = "Running" ] || [ "$state" = "Stopped" ]; then
+            vm_check_mounts
+            net_apply
+            info "The agentcell VM is running and matches the config"
+            return
+        fi
     fi
 
     if [ "$state" = "Running" ]; then
         if agent_sessions_running; then
             die "agentcell sessions are running in the VM." \
-                "Finish them and run: agentcell --vm-apply"
+                "Finish them and repeat the command."
         fi
         if vm_containers_running; then
             warn "Containers running in the VM (for example, plugin clusters) are stopped together with the VM."
@@ -431,14 +756,16 @@ cmd_vm_apply() {
     # :w — папка доступна на запись. Хранилище монтируется всегда.
     start_args=(--vm-type vz --mount-type virtiofs
         --cpus "$VM_CPU" --memory "$VM_MEMORY" --disk "$VM_DISK")
-    for dir in "${PROJECT_DIRS[@]}"; do
+    while IFS= read -r dir; do
         start_args+=(--mount "$dir:w")
-    done
-    start_args+=(--mount "$STATE_REAL:w")
+    done <<EOF
+$(vm_mount_list)
+EOF
 
     vm_start "${start_args[@]}"
     vm_fingerprint > "$VM_APPLIED_FILE"
-    vm_check_home_hidden
+    vm_check_mounts
+    net_apply
     info "The agentcell VM is ready"
 }
 
@@ -452,11 +779,7 @@ cmd_vm_status() {
     else
         echo "Config applied: no, run: agentcell --vm-apply"
     fi
-    if [ "$BLOCK_HOST_ACCESS" = "1" ]; then
-        echo "Containers can reach services on your Mac: no (BLOCK_HOST_ACCESS=1)"
-    else
-        echo "Containers can reach services on your Mac: yes (BLOCK_HOST_ACCESS=0)"
-    fi
+    net_describe
     echo "Folders visible to the VM (from the config):"
     for dir in "${PROJECT_DIRS[@]}"; do
         echo "  $dir"
@@ -524,6 +847,10 @@ plugin_supports_platform() {
 # не считайте их неиспользуемыми.
 
 plugin_add_network() {
+    # Сеть host или чужого контейнера обошла бы сетевые правила.
+    case "$1" in
+        host|container:*) die "A plugin tried to use the network '$1', which is not allowed." ;;
+    esac
     DOCKER_ARGS+=(--network "$1")
 }
 
@@ -623,10 +950,61 @@ run_plugin_hooks() {
     done
 }
 
+# --- Файлы проекта, которые выполняются на вашем компьютере ----------------------
+# Проект доступен агенту на запись, а некоторые файлы в нём потом выполняет ваш компьютер,
+# уже вне контейнера и с вашими ключами: настройки и хуки git, direnv, редактор, Claude
+# Code на хосте. Скрипт запоминает их до сессии и после неё показывает, что изменилось.
+# Git в проекте при этом не запускается: сама эта команда могла бы выполнить подложенное.
+# Список не полный: Makefile, package.json и обычный код в него не входят (docs/SECURITY.md).
+WATCHED_PATHS=".git/config .git/config.worktree .git/commondir .git/hooks .git/modules .husky .githooks
+.envrc .vscode/tasks.json .vscode/settings.json .vscode/launch.json .claude/settings.json
+.claude/settings.local.json .claude/hooks .mcp.json .pre-commit-config.yaml mise.toml .mise.toml"
+
+# По строке на файл: «контрольная-сумма путь». Для ссылки вместо суммы — куда она ведёт.
+watched_snapshot() {
+    local path file paths="$WATCHED_PATHS"
+    # .git бывает не папкой, а файлом или ссылкой, которые уводят git в другое место.
+    if [ ! -d "$CURRENT_DIR/.git" ] || [ -L "$CURRENT_DIR/.git" ]; then
+        paths=".git $paths"
+    fi
+    for path in $paths; do
+        [ -e "$CURRENT_DIR/$path" ] || [ -L "$CURRENT_DIR/$path" ] || continue
+        (
+            cd "$CURRENT_DIR"
+            if [ "$path" = ".git/modules" ]; then
+                find "$path" \( -name config -o -path '*/hooks/*' \) ! -name '*.sample' 2>/dev/null
+            else
+                find "$path" ! -type d ! -name '*.sample' 2>/dev/null
+            fi | while IFS= read -r file; do
+                if [ -L "$file" ]; then
+                    echo "link:$(readlink "$file" | tr ' ' '_') $file"
+                elif [ -f "$file" ]; then
+                    echo "$(cksum < "$file" 2>/dev/null | tr ' ' ':') $file"
+                else
+                    # Канал (FIFO) и подобное не читаем: чтение зависло бы навсегда.
+                    echo "special $file"
+                fi
+            done || true
+        )
+    done | sort
+}
+
+# Сравнивает с состоянием до сессии ($1) и предупреждает об изменениях.
+watched_report() {
+    local after changed
+    after="$(watched_snapshot)"
+    [ "$after" != "$1" ] || return 0
+    # Строки, которые есть только в одном из двух списков; из них берём имена файлов.
+    changed="$(printf '%s\n%s\n' "$1" "$after" | grep -v '^$' | sort | uniq -u | cut -d' ' -f2- | sort -u)"
+    warn "Files that can run code on your computer changed during this session:"
+    # Имя файла выбирает агент: управляющие символы убираем, чтобы он не затёр предупреждение.
+    printf '%s\n' "$changed" | LC_ALL=C tr -d '\000-\011\013-\037\177' | sed 's/^/WARN:   /' >&2
+    warn "Check them BEFORE you run git, make or your editor in this folder on your computer."
+}
+
 # --- Проверки перед запуском -------------------------------------------------
 
 HOME_DIR="$(cd "$HOME" && pwd -P)"
-HOME_PARENT="$(dirname "$HOME_DIR")"
 CURRENT_DIR="$(pwd -P)"
 
 # Папка хранилища хранит токен входа, поэтому закрываем её от других пользователей.
@@ -646,12 +1024,7 @@ if is_mac; then
 
     load_config
 
-    # Хранилище тоже монтируется в VM: проверяем его, как папки проектов. Конфиг не
-    # должен оказаться внутри хранилища, иначе агент смог бы его менять.
-    check_vm_mount "$STATE_REAL"
-    if is_inside "$(real_dir "$CONFIG_DIR")" "$STATE_REAL"; then
-        die "AGENTCELL_STATE ($STATE_REAL) must not contain $CONFIG_DIR."
-    fi
+    check_state_dir
     check_no_overlap
 
     case "${1:-}" in
@@ -672,10 +1045,17 @@ if is_mac; then
             ;;
     esac
 
+    # Отказ из «широкой» папки — до старта VM, чтобы не ждать его зря. Эта проверка идёт и
+    # раньше проверки PROJECT_DIR: иначе для домашней папки скрипт посоветовал бы добавить её.
+    check_wide_dir "Folder" "$CURRENT_DIR"
+
     vm_lock
     vm_ensure_running
     vm_unlock
 else
+    load_config
+    check_state_dir
+
     case "${1:-}" in
         --vm-status|--vm-stop|--vm-apply|--check-config)
             die "$1 works only on macOS: on Linux Docker runs directly on the host, without a VM."
@@ -685,6 +1065,8 @@ else
     if ! docker info >/dev/null 2>&1; then
         die "Docker is not available. Check that the daemon is running and your user is in the 'docker' group."
     fi
+    # Из домашней папки или из корня агент увидел бы ваши ключи, поэтому по умолчанию отказ.
+    check_wide_dir "Folder" "$CURRENT_DIR"
 fi
 
 dkr image inspect "$IMAGE" >/dev/null 2>&1 \
@@ -704,6 +1086,13 @@ if is_mac; then
         fi
     done
     if [ "$inside_project_dir" != "1" ]; then
+        # Та же папка, набранная иначе (другой регистр, /System/Volumes/Data).
+        for dir in "${PROJECT_DIRS[@]}"; do
+            if lies_inside "$CURRENT_DIR" "$dir"; then
+                die "Folder '$CURRENT_DIR' is inside PROJECT_DIR '$dir', but the path is written differently." \
+                    "cd into it using the path as written in the config."
+            fi
+        done
         die "Folder '$CURRENT_DIR' is not inside any PROJECT_DIR, so the agentcell VM cannot see it." \
             "Add a line to $CONFIG_FILE:" \
             "  PROJECT_DIR=$CURRENT_DIR" \
@@ -714,13 +1103,13 @@ if is_mac; then
         warn "'$CURRENT_DIR' is a PROJECT_DIR root without .git: the agent will see every folder inside it."
         warn "To work on a single project, cd into that project first."
     fi
-else
-    # Из домашней папки или из корня контейнер увидел бы почти всё, поэтому по умолчанию отказываем.
-    if [ "${AGENTCELL_ALLOW_ANY_DIR:-0}" != "1" ]; then
-        if [ "$CURRENT_DIR" = "/" ] || [ "$CURRENT_DIR" = "$HOME_DIR" ]; then
-            die "Refusing to mount '$CURRENT_DIR': it is too wide. cd into a project folder or set AGENTCELL_ALLOW_ANY_DIR=1."
-        fi
-    fi
+fi
+if [ -n "${AGENTCELL_ALLOW_ANY_DIR:-}" ]; then
+    warn "AGENTCELL_ALLOW_ANY_DIR is ignored since v0.3.0: use ALLOW_WIDE_DIR=True in $CONFIG_FILE"
+fi
+# Копию домашней папки (бэкап) не отличить от обычной, но выдают её такие папки.
+if [ -d "$CURRENT_DIR/.ssh" ] || [ -d "$CURRENT_DIR/.kube" ]; then
+    warn "'$CURRENT_DIR' has a .ssh or .kube folder inside: the agent will see it."
 fi
 
 # --- Сборка команды docker run -----------------------------------------------
@@ -762,6 +1151,19 @@ if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
     DOCKER_ARGS+=(-e ANTHROPIC_API_KEY)
 fi
 
+# При сетевых ограничениях прокси из настроек docker (~/.docker/config.json) обошёл бы
+# их: пустые переменные не дают docker подставить его в контейнер.
+if is_mac && net_restricted; then
+    for name in HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY \
+        http_proxy https_proxy ftp_proxy no_proxy all_proxy; do
+        DOCKER_ARGS+=(-e "$name=")
+    done
+fi
+# В белом списке открыты только адреса Claude: отключаем лишние обращения в сеть.
+if [ "$NET_MODE" = "whitelist" ]; then
+    DOCKER_ARGS+=(-e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1)
+fi
+
 # Плагины: проверка и подготовка. Без включающих переменных плагины ничего не делают.
 load_plugins
 run_plugin_hooks
@@ -772,4 +1174,25 @@ if [ "${1:-}" = "--shell" ]; then
     DOCKER_ARGS+=(--entrypoint bash)
 fi
 
-exec docker "${DOCKER_ARGS[@]}" "$IMAGE" "$@"
+# Не exec: после сессии нужно проверить файлы проекта. Код возврата сохраняется.
+before="$(watched_snapshot)"
+status=0
+if [ -t 0 ] && [ -t 1 ]; then
+    docker "${DOCKER_ARGS[@]}" "$IMAGE" "$@" || status=$?
+else
+    # Без терминала (cron, пайп, CI) agentcell могут остановить сигналом. Пока docker работает
+    # на переднем плане, bash сигнал не обрабатывает и контейнер остался бы без присмотра.
+    # Поэтому docker запускается в фоне (<&0 сохраняет ему ввод), а сигнал передаётся ему.
+    docker "${DOCKER_ARGS[@]}" "$IMAGE" "$@" <&0 &
+    child=$!
+    trap 'kill -TERM "$child" 2>/dev/null || true' INT TERM HUP
+    while true; do
+        status=0
+        wait "$child" || status=$?
+        # wait прерывается сигналом раньше, чем docker завершился: тогда ждём ещё.
+        kill -0 "$child" 2>/dev/null || break
+    done
+    trap - INT TERM HUP
+fi
+watched_report "$before"
+exit "$status"
