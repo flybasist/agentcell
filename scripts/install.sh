@@ -656,6 +656,12 @@ done
 # Dockerfile подаётся через stdin, чтобы docker не отправлял в сборку всю папку проекта.
 BUILD_ARGS=(build --no-cache
     --build-arg "CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION:-latest}")
+# macOS: сборка идёт прямо в сети VM, мимо правил для контейнеров. Правила уже стоят
+# (--vm-apply выше), и при NET_MODE=whitelist пакеты иначе не скачались бы. Агент в сборке не
+# участвует. На Linux правил нет, поэтому там сеть сборки обычная.
+if [ "$PLATFORM" = "macos" ]; then
+    BUILD_ARGS+=(--network host)
+fi
 if [ -n "${KUBECTL_VERSION:-}" ]; then
     BUILD_ARGS+=(--build-arg "KUBECTL_VERSION=$KUBECTL_VERSION")
 fi

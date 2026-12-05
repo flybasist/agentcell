@@ -29,7 +29,7 @@ Colima, которая не видит домашнюю папку. Необяз
 
 | Файл | Назначение |
 |---|---|
-| `Dockerfile` | Образ: `node:24` + `npm install -g @anthropic-ai/claude-code`, `ENTRYPOINT ["claude"]`; kubectl (версия закреплена, sha256) только при `WITH_KUBECTL=1` (плагин kind). Файлы проекта в образ не копируются. |
+| `Dockerfile` | Образ: `node:24` + `npm install -g @anthropic-ai/claude-code` (его install-скрипт разрешён явно, `--allow-scripts`), `ENTRYPOINT ["claude"]`; kubectl (версия закреплена, sha256) только при `WITH_KUBECTL=1` (плагин kind). Файлы проекта в образ не копируются. |
 | `scripts/agentcell` | Скрипт запуска на хосте (копируется в `~/bin`): проверки, на macOS — управление VM Colima `agentcell` (`--vm-*`), загрузка плагинов (`load_plugins`) и их функции, затем `docker run` с изоляцией. |
 | `scripts/install.sh` | Установка и обновление с любой версии: проверка окружения (`--check`), плагины (`--with`, `--without`), на macOS конфиг (вопросы или `--project-dir`) и `agentcell --vm-apply`, сборка образа, установка команды `agentcell`, запись `install-record`, при переходе с v0.1.0 — удаление старого образа. |
 | `scripts/uninstall.sh` | Удаление любой версии (`--keep-state`, `--plugin <имя>`): только опознанное как agentcell, со списком и подтверждением. |
@@ -62,7 +62,8 @@ Colima, которая не видит домашнюю папку. Необяз
    Docker) отклоняются; обход только через `ALLOW_WIDE_DIR=True` в конфиге, любое другое
    значение — `False`. На macOS запуск возможен ещё и только внутри `PROJECT_DIR`.
 5. **Обновление = свежий базовый образ (`docker pull`) и пересборка с `--no-cache`.** Иначе
-   Docker возьмёт из кэша старый слой с установкой Claude Code.
+   Docker возьмёт из кэша старый слой с установкой Claude Code. На macOS сборка идёт с
+   `--network host`: сетевые правила для контейнеров не должны ей мешать.
 6. **Пути внутри контейнера (`/workspace`, `/home/agent`) задаются только в скрипте запуска.**
    В Dockerfile их нет.
 7. **Скрипты совместимы с bash 3.2** (системный bash в macOS): без `mapfile`, без
