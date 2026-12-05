@@ -235,6 +235,7 @@ agentcell --dangerously-skip-permissions -p "задача"   # из скрипт
 | `agentcell sessions are running in the VM` | Завершите сессии agentcell и повторите команду. |
 | `Image 'agentcell' not found` | Выполните `./scripts/install.sh`. |
 | `DeadlineExceeded` при сборке образа | Так падала сборка в v0.2.0–v0.2.1, пока macOS ждала ответа в окне доступа docker к связке ключей. Установщик v0.2.2 сначала скачивает базовый образ отдельно и с повторами; если ошибка всё же есть, повторите `./scripts/install.sh`. |
+| Сборка образа падает при скачивании пакетов, а в конфиге `NET_MODE=whitelist` | Так было в v0.3.0. Обновите репозиторий и повторите `./scripts/install.sh`. |
 | macOS просит пароль для `docker-credential-osxkeychain` | Это docker просит доступ к связке ключей (там он хранит данные входа в реестры), а не agentcell. Нажмите «Разрешать всегда». |
 | `Could not set the network rules in the agentcell VM` | Правила не встали, поэтому запуск отменён; причина напечатана ниже. Выполните `agentcell --vm-stop` и запустите снова. |
 | `... is too wide: ...` | Это домашняя папка, `/` или папка с ключами. Перейдите в папку проекта; на свой риск — `ALLOW_WIDE_DIR=True` в конфиге. |

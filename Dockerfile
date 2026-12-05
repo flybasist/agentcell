@@ -40,8 +40,10 @@ RUN if [ "$WITH_KUBECTL" = "1" ]; then \
 LABEL agentcell.kubectl="${WITH_KUBECTL}"
 
 # Версию можно закрепить: --build-arg CLAUDE_CODE_VERSION=x.y.z
+# --allow-scripts разрешает install-скрипт пакета Claude Code (и только его): npm предупреждает
+# о неразрешённых скриптах, и без разрешения новые версии npm могут их пропускать.
 ARG CLAUDE_CODE_VERSION=latest
-RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
+RUN npm install -g --allow-scripts=@anthropic-ai/claude-code @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
 
 # Версия вморожена в образ, поэтому самообновление внутри контейнера не нужно:
 # обновляется Claude Code только пересборкой образа (scripts/install.sh).
