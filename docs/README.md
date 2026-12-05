@@ -99,7 +99,9 @@ Colima, которая не видит домашнюю папку. Необяз
     `colima ssh` явно подаётся скрипт правил.
 17. **Сетевые правила (macOS) ставятся перед каждым запуском** (`net_apply`) и живут в VM,
     не в контейнере. Не удалось — запуск прекращается. По умолчанию `HOST_ACCESS=none`.
-    Плагину запрещены сети `host` и `container:*`.
+    Плагину запрещены сети `host` и `container:*`. Значения `NET_DENY` и `NET_ALLOW` попадают
+    в скрипт, выполняемый в VM от root: новый вид значения — только со строгой проверкой. Без
+    имён в списках `dnsmasq` VM не трогается.
 18. **Проверка и старт VM — под замком `vm_lock`:** одновременные запуски не должны стартовать
     одну VM дважды. Длинный вывод `colima start/stop` скрыт (`colima_quiet`) и показывается только
     при ошибке.
@@ -114,6 +116,7 @@ Colima, которая не видит домашнюю папку. Необяз
 | Флаги изоляции, пути в контейнере, имя образа, переменные | `scripts/agentcell` |
 | Ключи конфига, проверки папок, список `SENSITIVE_NAMES` | `scripts/agentcell` (`load_config`, `check_*`) и шаблон в `scripts/install.sh` (`write_config`) |
 | Управление VM | `scripts/agentcell` (функции `vm_*`, `cmd_vm_*`) |
+| Сетевые правила, DNS-имена, адреса и имена Claude | `scripts/agentcell` (`net_vm_script`, `dns_*`, `add_net_item`, `CLAUDE_*`) |
 | Права агента в kind, срок токена, разрешение режима администратора | `plugins/kind/plugin.sh` (`kind_apply_rbac`, `kind_check_admin_allowed`, `kind_apply_admin_mode`), настройки `plugins/kind/config.example` |
 | Новый плагин | `plugins/<имя>/` и `docs/plugins/<имя>.md`; правила в `docs/PLUGINS.md` |
 | Как плагины загружаются, их API (`plugin_*`) | `scripts/agentcell` (раздел «Плагины») и `scripts/install.sh` |
