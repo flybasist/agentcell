@@ -58,14 +58,40 @@ VM_MEMORY=6            # памяти у VM, ГиБ
 VM_DISK=60             # диск VM, ГиБ (можно только увеличивать)
 ALLOW_WIDE_DIR=0       # 1 (в конфиге True) — разрешить «широкие» папки: домашнюю, / и т.п.
 NET_MODE=blacklist     # blacklist — открыто всё, кроме NET_DENY; whitelist — закрыто всё лишнее
-NET_DENY=""            # адреса и подсети IPv4 через пробел, куда контейнерам нельзя
-NET_ALLOW=""           # whitelist: что открыть дополнительно
+# NET_DENY (куда нельзя) и NET_ALLOW (что открыть в whitelist) раскладываются по видам,
+# каждый список — через пробел:
+NET_DENY=""            # адреса и подсети IPv4
+NET_DENY6=""           # адреса и подсети IPv6
+NET_DENY_NAMES=""      # DNS-имена (вместе с поддоменами)
+NET_ALLOW=""
+NET_ALLOW6=""
+NET_ALLOW_NAMES=""
 HOST_ACCESS=none       # сервисы на localhost Мака: none, all или порты через запятую
 NET_KEYS_SET=""        # какие сетевые ключи есть в конфиге (на Linux они не поддерживаются)
 
-# Адреса Anthropic, без которых Claude Code не работает; в режиме whitelist открыты всегда.
-# Источник: https://platform.claude.com/docs/en/api/ip-addresses (проверено 2026-12-04).
+# Адреса и имена Anthropic, без которых Claude Code не работает. Запретить их в NET_DENY
+# нельзя; в режиме whitelist всегда открыты адреса (имена в набор dnsmasq не добавляются:
+# вместе с ними открылись бы адреса всех их поддоменов, в том числе на чужих CDN).
+# Источник адресов: https://platform.claude.com/docs/en/api/ip-addresses (проверено 2026-12-04).
 CLAUDE_NETS="160.79.104.0/23 153.61.224.0/22"
+CLAUDE_NETS6="2607:6bc0::/48"
+CLAUDE_NAMES="api.anthropic.com claude.ai claude.com platform.claude.com mcp-proxy.anthropic.com"
+
+# Префиксы IPv6, внутри которых спрятаны адреса IPv4 (NAT64, 6to4, Teredo): через них можно
+# было бы обойти запрет IPv4, поэтому при любых ограничениях они закрыты.
+IPV6_TUNNEL_NETS="64:ff9b::/96 64:ff9b:1::/48 2002::/16 2001::/32"
+
+# Служебные сети VM (DNS и адрес Мака) и сети docker: их запрет в NET_DENY что-нибудь сломает.
+VM_SERVICE_NETS="192.168.5.0/24 172.17.0.0/16 172.18.0.0/16"
+
+# Имя набора адресов в VM, куда dnsmasq складывает адреса разрешённых имён, и сколько секунд
+# адрес в нём живёт после последнего DNS-ответа.
+DNS_SET="agentcell-names"
+DNS_SET_TIMEOUT=600
+DNS_CONF_FILE="/etc/dnsmasq.d/zz-agentcell.conf"   # наш файл настроек dnsmasq в VM
+
+# Переменные прокси, которые docker умеет сам подставлять в контейнер из ~/.docker/config.json.
+PROXY_VARS="HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy ftp_proxy no_proxy all_proxy"
 
 # --- Общие функции ---------------------------------------------------------------
 
@@ -349,8 +375,178 @@ check_ipv4() {
     else
         ok=0
     fi
-    [ "$ok" = "1" ] || die "$1 must be an IPv4 address or subnet (like 10.0.0.5 or 10.0.0.0/24), got '$2' in $CONFIG_FILE" \
-        "Domain names and IPv6 are not supported."
+    [ "$ok" = "1" ] || die "$1 has a bad IPv4 address or subnet (like 10.0.0.5 or 10.0.0.0/24): '$2' in $CONFIG_FILE"
+}
+
+# Разворачивает адрес IPv6 без длины подсети в 32 шестнадцатеричные цифры
+# (2001:db8::1 -> 20010db8000000000000000000000001). Неверный адрес — код возврата 1.
+ipv6_hex() {
+    local LC_ALL=C
+    local addr="$1" head tail group head_hex="" tail_hex="" count=0
+    case "$addr" in
+        ''|*[!0-9a-fA-F:]*|*:::*|*::*::*) return 1 ;;
+    esac
+    # Одно двоеточие в начале или в конце (не часть «::») — ошибка.
+    case "$addr" in
+        ::*) ;;
+        :*) return 1 ;;
+    esac
+    case "$addr" in
+        *::) ;;
+        *:) return 1 ;;
+    esac
+    case "$addr" in
+        *::*) head="${addr%%::*}"; tail="${addr#*::}" ;;
+        *) head="$addr"; tail="" ;;
+    esac
+    for group in $(printf '%s' "$head" | tr ':' ' '); do
+        [ "${#group}" -le 4 ] || return 1
+        head_hex="$head_hex$(printf '%04x' "0x$group")"
+        count=$((count + 1))
+    done
+    for group in $(printf '%s' "$tail" | tr ':' ' '); do
+        [ "${#group}" -le 4 ] || return 1
+        tail_hex="$tail_hex$(printf '%04x' "0x$group")"
+        count=$((count + 1))
+    done
+    case "$addr" in
+        # «::» заменяет хотя бы одну группу нулей.
+        *::*) [ "$count" -le 7 ] || return 1 ;;
+        *) [ "$count" -eq 8 ] || return 1 ;;
+    esac
+    while [ "$count" -lt 8 ]; do
+        head_hex="${head_hex}0000"
+        count=$((count + 1))
+    done
+    echo "$head_hex$tail_hex"
+}
+
+# Адрес IPv6 (2001:db8::1) или подсеть (2001:db8::/32).
+check_ipv6() {
+    local ok=1 prefix
+    ipv6_hex "${2%%/*}" >/dev/null || ok=0
+    case "$2" in
+        */*)
+            prefix="${2#*/}"
+            case "$prefix" in
+                ''|*[!0-9]*|0?*|????*) ok=0 ;;
+                *) [ "$prefix" -le 128 ] || ok=0 ;;
+            esac
+            ;;
+    esac
+    [ "$ok" = "1" ] || die "$1 has a bad IPv6 address or subnet (like 2001:db8::1 or 2001:db8::/32): '$2' in $CONFIG_FILE" \
+        "Ports (like db.example.com:5432) are not supported."
+}
+
+# DNS-имя (example.com). Имя попадает в настройки dnsmasq и в скрипт, который выполняется в
+# VM от root, поэтому разрешены только буквы, цифры, дефис и точки.
+check_name() {
+    local LC_ALL=C
+    local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+    local pattern="^($label\\.)+$label\$"
+    case "$2" in
+        '*'*|.*) die "$1: write the name without '*.' or a leading dot, subdomains are included: '$2' in $CONFIG_FILE" ;;
+    esac
+    # Последняя часть имени содержит букву: иначе это опечатка в адресе IPv4.
+    [[ "$2" =~ $pattern ]] && [ "${#2}" -le 253 ] && [[ "${2##*.}" =~ [a-z] ]] \
+        || die "$1 has a bad value '$2' in $CONFIG_FILE" \
+            "Expected an IPv4 or IPv6 address or subnet, or a DNS name like db.example.com" \
+            "(letters, digits, '-' and '.'; write international names in punycode)."
+}
+
+# Кладёт одно значение NET_DENY или NET_ALLOW ($1 — ключ, $2 — значение) в список своего
+# вида: IPv4 (ключ), IPv6 (ключ6) или DNS-имена (ключ_NAMES).
+add_net_item() {
+    local key="$1" item="$2"
+    case "$item" in
+        *://*)
+            die "$key: write an address or a DNS name, not a URL: '$item' in $CONFIG_FILE"
+            ;;
+        *:*)
+            check_ipv6 "$key" "$item"
+            eval "${key}6=\"\$${key}6 \$item\""
+            ;;
+        *[!0-9./]*)
+            # Регистр букв в DNS не важен; точка в конце имени необязательна.
+            item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]')"
+            item="${item%.}"
+            check_name "$key" "$item"
+            # Эти имена VM отвечает сама, и списки на них не действуют.
+            case ".$item" in
+                *.colima.internal|*.docker.internal|*.lima.internal|*.agentcell.internal)
+                    die "$key: '$item' is a name of the VM itself, lists have no effect on it. Remove it from $CONFIG_FILE" \
+                        "Access to services on your Mac is set by HOST_ACCESS."
+                    ;;
+            esac
+            eval "${key}_NAMES=\"\$${key}_NAMES \$item\""
+            ;;
+        *)
+            check_ipv4 "$key" "$item"
+            eval "$key=\"\$$key \$item\""
+            ;;
+    esac
+}
+
+# Успех, если подсети (или адреса) IPv4 пересекаются.
+ipv4_overlap() {
+    local a b c d first second bits=32 item
+    for item in "$1" "$2"; do
+        case "$item" in
+            */*) [ "$((10#${item#*/}))" -ge "$bits" ] || bits=$((10#${item#*/})) ;;
+        esac
+    done
+    IFS=. read -r a b c d <<<"${1%/*}"
+    first=$(((a << 24) + (b << 16) + (c << 8) + d))
+    IFS=. read -r a b c d <<<"${2%/*}"
+    second=$(((a << 24) + (b << 16) + (c << 8) + d))
+    [ "$((first >> (32 - bits)))" -eq "$((second >> (32 - bits)))" ]
+}
+
+# Успех, если подсети (или адреса) IPv6 пересекаются.
+ipv6_overlap() {
+    local first second bits=128 item digits rest
+    for item in "$1" "$2"; do
+        case "$item" in
+            */*) [ "${item#*/}" -ge "$bits" ] || bits="${item#*/}" ;;
+        esac
+    done
+    first="$(ipv6_hex "${1%%/*}")"
+    second="$(ipv6_hex "${2%%/*}")"
+    # Сравниваем общее начало: целые шестнадцатеричные цифры и оставшиеся биты следующей.
+    digits=$((bits / 4))
+    rest=$((bits % 4))
+    [ "${first:0:$digits}" = "${second:0:$digits}" ] || return 1
+    [ "$rest" -eq 0 ] \
+        || [ "$((0x${first:$digits:1} >> (4 - rest)))" -eq "$((0x${second:$digits:1} >> (4 - rest)))" ]
+}
+
+# NET_DENY не должен закрывать то, без чего не работает сам Claude, — иначе отказ.
+# Про запрет служебных сетей VM и docker — предупреждение.
+check_deny_lists() {
+    local item name net
+    for item in $NET_DENY_NAMES; do
+        for name in $CLAUDE_NAMES; do
+            case ".$name" in
+                *".$item") die "NET_DENY=$item would block Claude itself ($name). Remove it from $CONFIG_FILE" ;;
+            esac
+        done
+    done
+    for item in $NET_DENY; do
+        for net in $CLAUDE_NETS; do
+            ! ipv4_overlap "$item" "$net" \
+                || die "NET_DENY=$item would block Claude itself ($net). Remove it from $CONFIG_FILE"
+        done
+        for net in $VM_SERVICE_NETS; do
+            ! ipv4_overlap "$item" "$net" \
+                || warn "NET_DENY=$item overlaps $net, used by the VM and Docker: DNS or containers may stop working."
+        done
+    done
+    for item in $NET_DENY6; do
+        for net in $CLAUDE_NETS6; do
+            ! ipv6_overlap "$item" "$net" \
+                || die "NET_DENY=$item would block Claude itself ($net). Remove it from $CONFIG_FILE"
+        done
+    done
 }
 
 # Читает конфиг: строки КЛЮЧ=значение, пустые строки и строки с # пропускаются.
@@ -391,10 +587,11 @@ load_config() {
             NET_DENY|NET_ALLOW)
                 # В одной строке можно перечислить несколько значений через запятую или пробел,
                 # и сама строка может повторяться.
+                set -f   # чтобы «*» в значении не превратилась в имена файлов
                 for item in $(printf '%s' "$value" | tr ',' ' '); do
-                    check_ipv4 "$key" "$item"
-                    eval "$key=\"\$$key \$item\""
+                    add_net_item "$key" "$item"
                 done
+                set +f
                 NET_KEYS_SET="$NET_KEYS_SET $key"
                 ;;
             HOST_ACCESS)
@@ -432,7 +629,7 @@ load_config() {
             ;;
     esac
 
-    if [ "$NET_MODE" = "blacklist" ] && [ -n "$NET_ALLOW" ]; then
+    if [ "$NET_MODE" = "blacklist" ] && [ -n "$NET_ALLOW$NET_ALLOW6$NET_ALLOW_NAMES" ]; then
         warn "NET_ALLOW is used only with NET_MODE=whitelist, it has no effect now."
     fi
 
@@ -442,6 +639,8 @@ load_config() {
             "Remove them from $CONFIG_FILE: agentcell does not restrict the network on Linux."
         return 0
     fi
+
+    check_deny_lists
 
     while IFS= read -r value; do
         [ -n "$value" ] || continue
@@ -586,9 +785,45 @@ EOF
 # DOCKER-USER идёт весь исходящий трафик контейнеров VM, в том числе узлов и подов kind.
 # Правила не переживают перезапуск VM, поэтому ставятся заново перед каждым запуском.
 
+# DNS-имена работают через dnsmasq, который уже есть в VM Colima: agentcell добавляет ему
+# свой файл настроек и направляет на него все DNS-запросы контейнеров. Запрещённое имя не
+# резолвится. Адреса разрешённого имени dnsmasq складывает в набор ipset, открытый в
+# iptables. Без имён в списках ничего этого не включается.
+
 # Успех, если сеть ограничена сильнее обычного: белый список или непустой чёрный.
 net_restricted() {
-    [ "$NET_MODE" = "whitelist" ] || [ -n "$NET_DENY" ]
+    [ "$NET_MODE" = "whitelist" ] || [ -n "$NET_DENY$NET_DENY6$NET_DENY_NAMES" ]
+}
+
+# Успех, если открываются адреса по именам (NET_ALLOW с именами в режиме whitelist).
+dns_allow_used() {
+    [ "$NET_MODE" = "whitelist" ] && [ -n "$NET_ALLOW_NAMES" ]
+}
+
+# Успех, если в списках есть имена и dnsmasq в VM нужно настраивать.
+dns_filter_used() {
+    [ -n "$NET_DENY_NAMES" ] || dns_allow_used
+}
+
+# Печатает файл настроек dnsmasq для имён из конфига.
+dns_conf() {
+    local name
+    # Проверочная запись: по ней видно, что dnsmasq прочитал наш файл.
+    echo "address=/check.agentcell.internal/192.0.2.53"
+    # Запрещённое имя и его поддомены не резолвятся. Это сильнее разрешения ниже.
+    for name in $NET_DENY_NAMES; do
+        echo "local=/$name/"
+    done
+    if dns_allow_used; then
+        # Без кэша: адрес попадает в набор только из ответа, пришедшего снаружи.
+        echo "cache-size=0"
+        # В набор складываются только адреса IPv4, поэтому ответы IPv6 убираются.
+        echo "filter-AAAA"
+        # По строке на имя: слишком длинную строку dnsmasq не читает.
+        for name in $NET_ALLOW_NAMES; do
+            echo "ipset=/$name/$DNS_SET"
+        done
+    fi
 }
 
 # Печатает скрипт, который выполнится в VM от root. Цепочка AGENTCELL пересобирается
@@ -601,6 +836,19 @@ host_ip="$(getent hosts host.lima.internal | awk '{ print $1; exit }')"
 [ -n "$host_ip" ]
 resolvers="$(cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null \
     | awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ { print $2 }' | sort -u)"
+EOF
+    # Набор адресов разрешённых имён должен существовать раньше правила, которое на него
+    # ссылается. apt-get — с </dev/null: сам этот скрипт приходит в sh через стандартный ввод.
+    if dns_allow_used; then
+        cat <<EOF
+if ! command -v ipset >/dev/null; then
+    echo "Installing ipset in the VM..."
+    { apt-get update -qq && apt-get install -y -qq ipset; } </dev/null
+fi
+ipset create -exist $DNS_SET hash:ip timeout $DNS_SET_TIMEOUT
+EOF
+    fi
+    cat <<'EOF'
 {
 echo '*filter'
 echo ':AGENTCELL - [0:0]'
@@ -635,6 +883,9 @@ EOF
         for item in $CLAUDE_NETS $NET_ALLOW; do
             echo "echo '-A AGENTCELL -d $item -j RETURN'"
         done
+        if dns_allow_used; then
+            echo "echo '-A AGENTCELL -m set --match-set $DNS_SET dst -j RETURN'"
+        fi
         echo "echo '-A AGENTCELL -i docker0 -j REJECT'"
         echo "echo '-A AGENTCELL -i br-+ -j REJECT'"
     fi
@@ -645,19 +896,33 @@ echo 'COMMIT'
 first="$(iptables -S DOCKER-USER | sed -n 2p)"
 [ "$first" = "-A DOCKER-USER -j AGENTCELL" ] || iptables -I DOCKER-USER 1 -j AGENTCELL
 [ "$(iptables -S DOCKER-USER | sed -n 2p)" = "-A DOCKER-USER -j AGENTCELL" ]
-# IPv6: списки заданы только для IPv4, поэтому при ограничениях весь исходящий IPv6
-# контейнеров закрывается, иначе он был бы обходом.
+# IPv6. Без ограничений цепочка пустая. С ограничениями устроена как IPv4; имена из
+# NET_ALLOW открываются только по IPv4.
 {
 echo '*filter'
 echo ':AGENTCELL - [0:0]'
 EOF
     if net_restricted; then
-        cat <<'EOF'
-echo '-A AGENTCELL -o docker0 -j RETURN'
-echo '-A AGENTCELL -o br-+ -j RETURN'
-echo '-A AGENTCELL -i docker0 -j REJECT'
-echo '-A AGENTCELL -i br-+ -j REJECT'
-EOF
+        for item in $NET_DENY6 $IPV6_TUNNEL_NETS; do
+            echo "echo '-A AGENTCELL -d $item -j REJECT'"
+        done
+        echo "echo '-A AGENTCELL -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN'"
+        # DNS-запрос по IPv6 прошёл бы мимо фильтра имён: пусть клиент спросит по IPv4.
+        if dns_filter_used; then
+            for item in docker0 br-+; do
+                echo "echo '-A AGENTCELL -i $item -p udp --dport 53 -j REJECT'"
+                echo "echo '-A AGENTCELL -i $item -p tcp --dport 53 -j REJECT'"
+            done
+        fi
+    fi
+    if [ "$NET_MODE" = "whitelist" ]; then
+        echo "echo '-A AGENTCELL -o docker0 -j RETURN'"
+        echo "echo '-A AGENTCELL -o br-+ -j RETURN'"
+        for item in $CLAUDE_NETS6 $NET_ALLOW6; do
+            echo "echo '-A AGENTCELL -d $item -j RETURN'"
+        done
+        echo "echo '-A AGENTCELL -i docker0 -j REJECT'"
+        echo "echo '-A AGENTCELL -i br-+ -j REJECT'"
     fi
     cat <<'EOF'
 echo 'COMMIT'
@@ -673,6 +938,101 @@ if ip6tables -S DOCKER-USER >/dev/null 2>&1; then
     [ "$(ip6tables -S DOCKER-USER | sed -n 2p)" = "-A DOCKER-USER -j AGENTCELL" ]
 fi
 EOF
+    if dns_filter_used; then
+        dns_vm_script_on
+    else
+        dns_vm_script_off
+    fi
+}
+
+# Часть скрипта для VM: включить или обновить фильтр имён. dnsmasq перезапускается и набор
+# адресов очищается только при изменении файла настроек, чтобы не мешать работающим сессиям.
+dns_vm_script_on() {
+    echo 'conf="$(mktemp)"'
+    echo "cat > \"\$conf\" <<'DNSCONF'"
+    dns_conf
+    echo 'DNSCONF'
+    cat <<EOF
+target=$DNS_CONF_FILE
+set_name=$DNS_SET
+EOF
+    cat <<'EOF'
+# Фильтр рассчитан на то, как устроена VM Colima: один DNS-сервер, и это dnsmasq самой VM
+# (его адрес принадлежит VM). Иначе запросы контейнеров ушли бы мимо фильтра.
+if [ "$(printf '%s\n' "$resolvers" | grep -c .)" != "1" ] \
+    || ! ip -o -4 addr show | grep -qF " $resolvers/" \
+    || [ ! -d /etc/dnsmasq.d ] || ! systemctl cat dnsmasq >/dev/null 2>&1; then
+    echo "DNS names need the dnsmasq of the Colima VM, but this VM is set up differently."
+    exit 1
+fi
+# applied — копия того, с чем dnsmasq действительно перезапущен (после перезагрузки VM её нет).
+applied=/run/agentcell-dns.applied
+# Прежний файл сохраняется: если новый не заработает, он возвращается, и запреты имён у уже
+# работающих сессий и подов не пропадают.
+prev="$(mktemp)"
+if [ -f "$target" ]; then cat "$target" > "$prev"; fi
+restore_dns() {
+    rm -f "$applied"
+    if [ -s "$prev" ]; then install -m 644 "$prev" "$target"; else rm -f "$target"; fi
+    systemctl reset-failed dnsmasq 2>/dev/null || true
+    # Если dnsmasq не поднимается и с прежним файлом, файл остаётся: лучше VM без DNS, чем
+    # запреты имён, молча снятые у работающих сессий.
+    if ! systemctl restart dnsmasq; then
+        echo "dnsmasq in the VM does not start: there is no DNS until it is fixed."
+        echo "If agentcell --vm-stop does not help: colima delete --profile agentcell, then ./scripts/install.sh"
+    fi
+    rm -f "$conf" "$prev"
+}
+if ! cmp -s "$conf" "$target" || ! cmp -s "$conf" "$applied"; then
+    rm -f "$applied"
+    install -m 644 "$conf" "$target"
+    systemctl reset-failed dnsmasq 2>/dev/null || true
+    if ! dnsmasq --test -7 /etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new || ! systemctl restart dnsmasq; then
+        restore_dns
+        echo "dnsmasq in the VM did not accept the DNS rules."
+        exit 1
+    fi
+    ipset flush "$set_name" 2>/dev/null || true
+    cp "$conf" "$applied"
+fi
+# Проверка по факту: VM спрашивает имена у dnsmasq, и тот прочитал наш файл.
+if [ "$(getent ahostsv4 check.agentcell.internal | awk '{ print $1; exit }')" != "192.0.2.53" ]; then
+    restore_dns
+    echo "The DNS rules are not active in the VM (self-check failed)."
+    exit 1
+fi
+rm -f "$conf" "$prev"
+# Запросы контейнеров к любому DNS-серверу направляются на dnsmasq VM.
+{
+echo '*nat'
+echo ':AGENTCELL-DNS - [0:0]'
+for iface in docker0 br-+; do
+    for proto in udp tcp; do
+        echo "-A AGENTCELL-DNS -i $iface ! -d $resolvers -p $proto --dport 53 -j DNAT --to-destination $resolvers:53"
+    done
+done
+echo 'COMMIT'
+} | iptables-restore --noflush
+iptables -t nat -C PREROUTING -j AGENTCELL-DNS 2>/dev/null || iptables -t nat -I PREROUTING 1 -j AGENTCELL-DNS
+EOF
+    if ! dns_allow_used; then
+        echo "if command -v ipset >/dev/null; then ipset destroy $DNS_SET 2>/dev/null || true; fi"
+    fi
+}
+
+# Часть скрипта для VM: имён в списках нет — убрать следы фильтра, если они остались.
+dns_vm_script_off() {
+    cat <<EOF
+if iptables -t nat -S AGENTCELL-DNS >/dev/null 2>&1; then
+    iptables -t nat -F AGENTCELL-DNS
+fi
+if [ -f $DNS_CONF_FILE ]; then
+    rm -f $DNS_CONF_FILE /run/agentcell-dns.applied
+    systemctl reset-failed dnsmasq 2>/dev/null || true
+    systemctl restart dnsmasq
+fi
+if command -v ipset >/dev/null; then ipset destroy $DNS_SET 2>/dev/null || true; fi
+EOF
 }
 
 # Ставит правила в запущенной VM. Не получилось — отказ: без правил агент не запускается.
@@ -684,14 +1044,30 @@ net_apply() {
             "Try: agentcell --vm-stop, then run agentcell again."
 }
 
+# После --vm-apply с ограничениями: отвечает ли Claude из контейнера. Только предупреждение:
+# причиной может быть и отсутствие интернета.
+claude_connect_check() {
+    net_restricted || return 0
+    dkr image inspect "$IMAGE" >/dev/null 2>&1 || return 0
+    # Прокси отключается так же, как в обычной сессии с ограничениями.
+    local name no_proxy_args=()
+    for name in $PROXY_VARS; do
+        no_proxy_args+=(-e "$name=")
+    done
+    dkr run --rm "${no_proxy_args[@]}" --entrypoint curl "$IMAGE" \
+        -sS -o /dev/null -m 15 https://api.anthropic.com/ </dev/null >/dev/null 2>&1 \
+        || warn "A test container could not reach https://api.anthropic.com: check your internet connection and network settings."
+}
+
 # Краткое описание сетевых настроек для --vm-status.
 net_describe() {
+    local denied="$NET_DENY$NET_DENY6$NET_DENY_NAMES" allowed="$NET_ALLOW$NET_ALLOW6$NET_ALLOW_NAMES"
     echo "Network mode: $NET_MODE"
-    if [ -n "$NET_DENY" ]; then
-        echo "  always blocked:$NET_DENY"
+    if [ -n "$denied" ]; then
+        echo "  always blocked:$denied"
     fi
     if [ "$NET_MODE" = "whitelist" ]; then
-        echo "  open: Claude ($CLAUDE_NETS), DNS, containers in the VM${NET_ALLOW:+, and:$NET_ALLOW}"
+        echo "  open: Claude, DNS, containers in the VM${allowed:+, and:$allowed}"
     fi
     echo "Services on your Mac reachable from containers (HOST_ACCESS): $HOST_ACCESS"
 }
@@ -736,6 +1112,7 @@ cmd_vm_apply() {
         if [ "$state" = "Running" ] || [ "$state" = "Stopped" ]; then
             vm_check_mounts
             net_apply
+            claude_connect_check
             info "The agentcell VM is running and matches the config"
             return
         fi
@@ -766,6 +1143,7 @@ EOF
     vm_fingerprint > "$VM_APPLIED_FILE"
     vm_check_mounts
     net_apply
+    claude_connect_check
     info "The agentcell VM is ready"
 }
 
@@ -1154,8 +1532,7 @@ fi
 # При сетевых ограничениях прокси из настроек docker (~/.docker/config.json) обошёл бы
 # их: пустые переменные не дают docker подставить его в контейнер.
 if is_mac && net_restricted; then
-    for name in HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY \
-        http_proxy https_proxy ftp_proxy no_proxy all_proxy; do
+    for name in $PROXY_VARS; do
         DOCKER_ARGS+=(-e "$name=")
     done
 fi

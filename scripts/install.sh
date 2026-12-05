@@ -321,13 +321,17 @@ HOST_ACCESS=none
 #             npm install, git clone и скачивание образов подами не работают без NET_ALLOW.
 NET_MODE=blacklist
 
-# Куда контейнерам нельзя никогда (в обоих режимах). Адреса и подсети IPv4, по строке
-# на значение или через запятую. Доменные имена не поддерживаются.
+# Куда контейнерам нельзя никогда (в обоих режимах): адреса и подсети IPv4 и IPv6 или
+# DNS-имена (вместе с поддоменами), по строке на значение или через запятую. Запрет имени
+# защищает только от случайностей: по IP-адресу или другому имени сервис остаётся доступен.
 #NET_DENY=192.0.2.10
 #NET_DENY=198.51.100.0/24
+#NET_DENY=2001:db8::/32
+#NET_DENY=prod.example.com
 
-# Только для whitelist: что открыть дополнительно.
+# Только для whitelist: что открыть дополнительно. Имя открывает свои адреса IPv4.
 #NET_ALLOW=10.20.0.0/16
+#NET_ALLOW=registry.npmjs.org
 
 # --- На свой риск ---------------------------------------------------------------------------
 
@@ -373,6 +377,25 @@ print_changes_030() {
     fi
     echo "      - Folders that contain your keys (~/.ssh, ~/.kube, ...) are refused unless"
     echo "        ALLOW_WIDE_DIR=True is set in $CONFIG_FILE"
+}
+
+# Успех, если установленная команда — agentcell v0.3.x (HOST_ACCESS уже есть, DNS-имён ещё нет),
+# а в конфиге есть NET_DENY: для такой установки меняется поведение IPv6.
+is_03x_with_deny() {
+    [ -f "$1" ] \
+        && grep -q '^HOST_ACCESS=' "$1" \
+        && ! grep -q '^CLAUDE_NAMES=' "$1" \
+        && [ -f "$CONFIG_FILE" ] \
+        && grep -qE '^[[:space:]]*NET_DENY=' "$CONFIG_FILE"
+}
+
+# Что меняется в поведении при обновлении с v0.3.x на v0.4.0, если задан NET_DENY.
+print_changes_040() {
+    echo ""
+    warn "Behaviour changed in v0.4.0 (details: docs/QUICKSTART.md, section about updating):"
+    echo "      - With NET_DENY in blacklist mode, IPv6 is no longer closed completely: only the"
+    echo "        listed IPv6 addresses (and the NAT64, 6to4 and Teredo prefixes) are blocked."
+    echo "        Add your IPv6 addresses to NET_DENY in $CONFIG_FILE"
 }
 
 # Настройка BLOCK_HOST_ACCESS из v0.2.x больше не действует: комментируем её, чтобы
@@ -585,11 +608,15 @@ if [ "$CHECK_ONLY" = "1" ]; then
     exit 0
 fi
 
-# Что за установка перед нами: впервые, обновление с v0.1.0 или обновление v0.2.x.
+# Что за установка перед нами: впервые или обновление (и с какой версии).
 UPGRADE_FROM_010=0
 UPGRADE_FROM_OLD=0
+UPGRADE_FROM_03X_DENY=0
 if is_before_030_launcher "$BIN_DIR/agentcell"; then
     UPGRADE_FROM_OLD=1
+fi
+if [ "$PLATFORM" = "macos" ] && is_03x_with_deny "$BIN_DIR/agentcell"; then
+    UPGRADE_FROM_03X_DENY=1
 fi
 if [ "$PLATFORM" = "macos" ] && is_v010_launcher "$BIN_DIR/agentcell"; then
     UPGRADE_FROM_010=1
@@ -744,6 +771,9 @@ esac
 
 if [ "$UPGRADE_FROM_OLD" = "1" ]; then
     print_changes_030
+fi
+if [ "$UPGRADE_FROM_03X_DENY" = "1" ]; then
+    print_changes_040
 fi
 
 echo ""
