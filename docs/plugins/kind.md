@@ -8,11 +8,58 @@
 прямо на вашем компьютере. Без плагина agentcell работает как обычно: kind и kubectl ему не
 нужны.
 
-## Что нужно
+## Быстрый старт
 
-- macOS с настроенной VM agentcell (см. [QUICKSTART.md](../QUICKSTART.md)).
-- `kind` на Маке: `brew install kind` (он нужен только для создания кластера). kubectl на
-  Маке не нужен.
+**После обновления с версии без kind плагин сам не появится: выполните все шаги ниже. Если kind
+уже был установлен, ничего делать не нужно: плагин, его настройки и kubectl в образе остались.**
+
+Только macOS, agentcell уже установлен и настроен ([QUICKSTART.md](../QUICKSTART.md)). По
+шагам, от нуля до работающего агента:
+
+**1. Поставьте kind на Мак** (нужен только для создания кластера; kubectl на Маке не нужен):
+
+```bash
+brew install kind
+```
+
+**2. Поставьте плагин** из папки репозитория. Команда пересоберёт образ с kubectl:
+
+```bash
+./scripts/install.sh --with kind
+```
+
+Увидите `OK: Plugin 'kind' installed: ...`.
+
+**3. Проверьте, что VM запущена.** Установщик на шаге 2 её уже запустил; если с тех пор VM
+останавливали (`agentcell --vm-stop`, перезагрузка Мака), запустите её. kind сам VM не
+поднимает и при остановленной VM падает с непонятной ошибкой. Эта команда запускает
+остановленную VM, ничего не меняя в ней:
+
+```bash
+agentcell --vm-apply
+```
+
+**4. Создайте кластер** в VM agentcell (один раз; переживает остановку VM). Ключ
+`--kubeconfig` обязателен: без него kind допишет кластер в ваш `~/.kube/config` и переключит
+там текущий контекст.
+
+```bash
+DOCKER_CONTEXT=colima-agentcell kind create cluster --name lab \
+  --kubeconfig ~/.config/agentcell/kind-lab.kubeconfig
+```
+
+**5. Запустите агента с кластером** из папки проекта:
+
+```bash
+cd ~/src/my-project
+AGENTCELL_KIND_CLUSTER=lab agentcell
+```
+
+Что увидите: агент запускается как обычно; внутри контейнера `kubectl` уже настроен на
+namespace `agent`, где агент администратор. Смотреть ноды, namespaces, storageclasses и CRD он
+тоже может. Привилегированные поды запрещены.
+
+Что-то не получилось: [«Частые проблемы»](#частые-проблемы) ниже.
 
 ## Установка и удаление
 
@@ -30,34 +77,13 @@
 KUBECTL_VERSION=v1.xx.y ./scripts/install.sh --with kind
 ```
 
-## Как пользоваться
+Чем `uninstall.sh --plugin kind` отличается от `install.sh --without kind`:
+[FAQ.md](../FAQ.md#чем-uninstallsh---plugin-kind-отличается-от-installsh---without-kind).
 
-**1. Создать кластер** в VM agentcell (один раз; переживает остановку VM). VM должна быть
-запущена: kind сам её не поднимает и при остановленной VM падает с непонятной ошибкой.
-`agentcell --vm-apply` запускает остановленную VM, ничего не меняя в ней.
+## Дополнительно
 
-```bash
-agentcell --vm-apply
-DOCKER_CONTEXT=colima-agentcell kind create cluster --name lab \
-  --kubeconfig ~/.config/agentcell/kind-lab.kubeconfig
-```
-
-`--kubeconfig` обязателен: без него kind допишет кластер в ваш `~/.kube/config` и
-переключит там текущий контекст.
-
-**2. Запустить агента с кластером:**
-
-```bash
-cd ~/src/my-project
-AGENTCELL_KIND_CLUSTER=lab agentcell
-```
-
-Внутри контейнера `kubectl` уже настроен: namespace `agent`, где агент — администратор.
-Смотреть ноды, namespaces, storageclasses и CRD он тоже может. Привилегированные поды
-запрещены.
-
-**3. Если нужны права на весь кластер** (CRD, операторы). Режим по умолчанию запрещён:
-сначала прочитайте раздел «cluster-admin» ниже, затем задайте `ALLOW_ADMIN=True` в
+**Права на весь кластер** (CRD, операторы). Режим по умолчанию запрещён: сначала прочитайте
+раздел «cluster-admin» ниже, затем задайте `ALLOW_ADMIN=True` в
 `~/.config/agentcell/plugins/kind/config` и запустите:
 
 ```bash
