@@ -832,6 +832,17 @@ net_vm_script() {
     local item
     cat <<'EOF'
 set -e
+# Colima при создании VM записывает её тогдашний адрес в настройки dnsmasq (listen-address)
+# и в resolv.conf и потом их не меняет. Если после обновления Lima VM получает другой адрес,
+# dnsmasq не стартует и DNS в VM не работает. Помогает только пересоздание VM.
+# Сверяются только внешние адреса IPv4 (Colima пишет один такой); localhost и IPv6 пропускаются.
+for addr in $(sed -n 's/^listen-address=//p' /etc/dnsmasq.d/01-colima.conf 2>/dev/null | tr ',' ' '); do
+    case "$addr" in 127.*|*:*) continue ;; esac
+    if ! ip -o -4 addr show | grep -qF " $addr/"; then
+        echo "VM_ADDRESS_CHANGED: DNS in the VM is set up for $addr, but the VM no longer has this address."
+        exit 1
+    fi
+done
 host_ip="$(getent hosts host.lima.internal | awk '{ print $1; exit }')"
 [ -n "$host_ip" ]
 resolvers="$(cat /etc/resolv.conf /run/systemd/resolve/resolv.conf 2>/dev/null \
@@ -1038,10 +1049,23 @@ EOF
 # Ставит правила в запущенной VM. Не получилось — отказ: без правил агент не запускается.
 net_apply() {
     local output
-    output="$(net_vm_script | colima ssh --profile "$VM_PROFILE" -- sudo sh 2>&1)" \
-        || die "Could not set the network rules in the agentcell VM, so nothing is started." \
-            "$output" \
-            "Try: agentcell --vm-stop, then run agentcell again."
+    if output="$(net_vm_script | colima ssh --profile "$VM_PROFILE" -- sudo sh 2>&1)"; then
+        return
+    fi
+    # Строка colima «level=fatal msg="exit status 1"» ничего не объясняет: причину уже
+    # напечатал скрипт в VM.
+    output="$(grep -v 'level=fatal msg="exit status' <<<"$output" || true)"
+    # Адрес VM сменился: перезапуск не поможет, нужна новая VM (см. начало net_vm_script).
+    if grep -q '^VM_ADDRESS_CHANGED: ' <<<"$output"; then
+        die "Could not set the network rules in the agentcell VM, so nothing is started." \
+            "$(sed -n 's/^VM_ADDRESS_CHANGED: //p' <<<"$output")" \
+            "This happens after Colima or Lima is updated: the VM has no working DNS." \
+            "Restarting the VM does not help. Recreate it: colima delete --profile $VM_PROFILE" \
+            "then run scripts/install.sh from the repository. The config, login and plugins are kept."
+    fi
+    die "Could not set the network rules in the agentcell VM, so nothing is started." \
+        "$output" \
+        "Try: agentcell --vm-stop, then run agentcell again."
 }
 
 # После --vm-apply с ограничениями: отвечает ли Claude из контейнера. Только предупреждение:

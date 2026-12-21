@@ -105,7 +105,8 @@ was set up`).
 ```
 
 Установщик заново спросит папки проектов, плагины поставьте снова. Если нужно пересоздать
-только VM (ошибка `The agentcell VM sees a folder that is not in the config`):
+только VM (ошибки `The agentcell VM sees a folder that is not in the config` или `the VM no
+longer has this address`):
 
 ```bash
 colima delete --profile agentcell
@@ -114,6 +115,26 @@ colima delete --profile agentcell
 
 Конфиг, плагины и вход при этом сохранятся. Подробности:
 [UNINSTALL.md](UNINSTALL.md#переустановка-с-нуля).
+
+### После обновления macOS или brew `agentcell` перестал запускаться
+
+Если в ошибке есть `DNS in the VM is set up for ..., but the VM no longer has this address`,
+пересоздайте VM:
+
+```bash
+colima delete --profile agentcell
+./scripts/install.sh
+```
+
+Конфиг, плагины и вход сохранятся. Образ и кластеры kind внутри VM удалятся, установщик
+соберёт образ заново. Перезапуск VM (`agentcell --vm-stop`) здесь не помогает.
+
+Почему так. Colima при создании VM записывает её адрес в настройки DNS внутри VM и потом их не
+меняет. Адрес же VM выдаёт Lima при каждом запуске VM. Если обновление Lima (обычно через brew)
+поменяло этот адрес, DNS-сервер VM (`dnsmasq`) не может запуститься на старом адресе, и в VM нет
+DNS. agentcell без работающего DNS не запускается. Новая VM получает адрес заново, и
+настройки снова совпадают. Сработать это может не сразу после обновления brew, а при следующем
+запуске VM, например после перезагрузки Мака.
 
 ### Как остановить VM и освободить память?
 
@@ -404,7 +425,8 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts
 
 | Сообщение или симптом | Что делать |
 |---|---|
-| `Could not set the network rules in the agentcell VM` | Правила не встали, поэтому запуск отменён; причина напечатана ниже. Выполните `agentcell --vm-stop` и запустите снова. Если в причине `Installing ipset`, проверьте интернет; если `DNS names need the dnsmasq` или `DNS rules` — обновите agentcell или уберите имена из списков. |
+| `Could not set the network rules in the agentcell VM` | Правила не встали, поэтому запуск отменён; причина и совет напечатаны ниже. Обычно помогает `agentcell --vm-stop` и новый запуск. Если в причине `Installing ipset`, проверьте интернет; если `DNS names need the dnsmasq` или `DNS rules` — уберите имена из списков. |
+| `... but the VM no longer has this address` | Адрес VM сменился после обновления (macOS, brew, Colima или Lima), DNS в VM не работает. Пересоздайте VM: [после обновления macOS или brew](#после-обновления-macos-или-brew-agentcell-перестал-запускаться). |
 | `NET_DENY=... would block Claude itself` | Запрет накрывает адреса или имя Claude. Сузьте или уберите его. |
 | `... has a bad value` (или `bad IPv4`, `bad IPv6`, `not a URL`) | В `NET_DENY` и `NET_ALLOW` допустимы адреса и подсети IPv4 и IPv6 и DNS-имена с точкой: без `*.`, `https://` и порта. |
 | `... is a name of the VM itself` | Имена `*.docker.internal`, `*.lima.internal`, `*.colima.internal` в списках не действуют: доступ к Маку задаётся `HOST_ACCESS`. |
