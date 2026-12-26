@@ -215,6 +215,21 @@ printf 'kind: Config\nusers:\n- name: me\n  user:\n    password: example\n' > "$
 check "kubeconfig with a password is found" yes "$(yes_no grep -qF 'deploy/password.yaml' <<<"$(warn_kubeconfigs 2>&1)")"
 check "kubeconfig is found" yes "$(yes_no grep -qF 'deploy/my cluster.yaml' <<<"$(warn_kubeconfigs 2>&1)")"
 
+# --- Аварийный режим ---------------------------------------------------------------------
+
+refused="$(try_config "PROJECT_DIR=$HOME")"
+check "home folder is refused" yes "$(yes_no grep -q 'is too wide' <<<"$refused")"
+check "refusal does not advertise the bypass" no "$(yes_no grep -q ALLOW_WIDE_DIR <<<"$refused")"
+check "a parent of the home folder is refused" yes \
+    "$(yes_no grep -q 'is too wide' <<<"$(try_config "PROJECT_DIR=$TMP_DIR")")"
+check "home folder in emergency mode" ok "$(try_config "PROJECT_DIR=$HOME" ALLOW_WIDE_DIR=True)"
+# Папка проекта без git — обычный случай: ни отказа, ни предупреждения.
+check "a plain folder is not wide" "" "$(check_wide_dir Folder "$TMP_DIR/src" 2>&1; emergency_confirm 2>&1)"
+# Печатает yes, если запуск из домашней папки в аварийном режиме прошёл дальше подтверждения.
+start_in_home() { (ALLOW_WIDE_DIR=1; check_wide_dir Folder "$HOME"; emergency_confirm; echo started) 2>&1; }
+check "emergency mode shows the warning" yes "$(yes_no grep -q 'EMERGENCY MODE' <<<"$(start_in_home <<<"$EMERGENCY_PHRASE")")"
+check "emergency mode needs a terminal" no "$(yes_no grep -qx started <<<"$(start_in_home <<<"$EMERGENCY_PHRASE")")"
+
 # --- Итог ----------------------------------------------------------------------------------
 
 echo "Passed: $PASSED, failed: $FAILED"
