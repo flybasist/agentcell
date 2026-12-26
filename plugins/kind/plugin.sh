@@ -3,7 +3,7 @@
 # общие правила плагинов: docs/PLUGINS.md.
 #
 # Этот файл не запускают сам: его загружает scripts/agentcell (source). Поэтому здесь можно
-# пользоваться функциями и переменными ядра (die, info, warn, dkr, STATE_REAL и т.д.).
+# пользоваться функциями и переменными ядра (die, info, warn, dkr, PROJECT_STATE и т.д.).
 #
 # Плагин включается переменной окружения; без неё он ничего не делает:
 #   AGENTCELL_KIND_CLUSTER=<имя>   подключить агента к кластеру с этим именем
@@ -300,13 +300,13 @@ kind_write_kubeconfig() {
     # base64 без переносов строк одинаково на macOS и Linux.
     ca_data="$(dkr exec "$KIND_NODE" cat /etc/kubernetes/pki/ca.crt | base64 | tr -d '\n')"
 
-    # Хранилище доступно агенту на запись, а пишем мы в него с вашими правами. Если агент
+    # Хранилище проекта доступно агенту на запись, а пишем мы в него с вашими правами. Если агент
     # подменил папку или файл ссылкой на ваш файл (например, ~/.kube/config), писать по ней
     # нельзя.
-    kube_dir="$STATE_REAL/.kube"
+    kube_dir="$PROJECT_STATE/.kube"
     kube_file="$kube_dir/$KIND_KUBECONFIG_NAME"
     [ ! -L "$kube_dir" ] || die "'$kube_dir' is a symbolic link, refusing to write there." \
-        "Something in the state folder replaced it. Remove it: rm '$kube_dir'"
+        "Something in the project's state folder replaced it. Remove it: rm '$kube_dir'"
     [ ! -d "$kube_file" ] || die "'$kube_file' is a folder, expected a file. Remove it."
     mkdir -p "$kube_dir"
     chmod 700 "$kube_dir"

@@ -14,12 +14,14 @@
 
 Термины:
 
-- **Хранилище** — папка `~/.config/agentcell/state` на вашем компьютере. Внутри контейнера это
-  домашняя папка агента `/home/agent`. Там лежат вход в аккаунт Claude, настройки и кэш.
+- **Хранилище** — папка проекта в `~/.config/agentcell/state/projects/` на вашем компьютере, у
+  каждого проекта своя. Внутри контейнера это домашняя папка агента `/home/agent`. Там лежат
+  настройки, память, сессии и кэш.
+- **Токен входа** — файл `~/.config/agentcell/claude-token`, общий для всех проектов.
 - **Конфиг** — файл `~/.config/agentcell/config` (на macOS): папки проектов, ресурсы VM,
   сетевые правила.
 - **VM** — собственная виртуальная машина Colima `agentcell` (только macOS). Контейнеры
-  работают внутри неё, а она видит только папки из конфига и хранилище.
+  работают внутри неё, а она видит только папки из конфига и хранилища.
 
 ## Установка и обновление
 
@@ -44,7 +46,7 @@
 
 | Что | Что происходит |
 |---|---|
-| Вход в аккаунт и всё в хранилище | не трогается |
+| Токен входа и хранилища проектов | не трогаются |
 | Конфиг `~/.config/agentcell/config` | не меняется (одно исключение: устаревшую строку `BLOCK_HOST_ACCESS` установщик закомментирует) |
 | Установленные плагины | остаются и обновляются до кода из репозитория |
 | Настройки плагинов (`plugins/<имя>/config`) | не перезаписываются |
@@ -63,7 +65,7 @@
 |---|---|---|
 | Папки проектов | `PROJECT_DIR` (строк может быть несколько) | `agentcell --vm-apply` |
 | Ресурсы VM | `VM_CPU`, `VM_MEMORY` (ГиБ), `VM_DISK` (ГиБ, только увеличивать) | `agentcell --vm-apply` |
-| Сеть | `HOST_ACCESS`, `NET_MODE`, `NET_DENY`, `NET_ALLOW` | ничего: при следующем запуске `agentcell` |
+| Сеть | `HOST_ACCESS`, `NET_MODE`, `NET_DENY`, `NET_ALLOW`, `NET_DNS` | ничего: при следующем запуске `agentcell` |
 
 `--vm-apply` перезапускает VM. Если в ней работают сессии `agentcell`, команда откажется
 (`agentcell sessions are running in the VM`): завершите их и повторите. Кластеры kind в VM на
@@ -86,7 +88,7 @@ was set up`).
 
 ### Какие ограничения у `PROJECT_DIR`?
 
-- Папки не должны пересекаться ни друг с другом, ни с хранилищем. Colima сравнивает пути
+- Папки не должны пересекаться ни друг с другом, ни с папкой хранилищ (`state`). Colima сравнивает пути
   как строки, поэтому `~/src` и `~/src2` она уже считает пересекающимися
   (`Folders '...' overlap`): оставьте одну папку или переименуйте.
 - Путь абсолютный, в нём нет `:` и `,`; `/` на macOS не поддерживается.
@@ -97,7 +99,7 @@ was set up`).
 
 ### Как переустановить с нуля или пересоздать VM?
 
-Переустановка с сохранением входа в аккаунт:
+Переустановка с сохранением входа и данных проектов:
 
 ```bash
 ./scripts/uninstall.sh --keep-state
@@ -113,7 +115,7 @@ colima delete --profile agentcell
 ./scripts/install.sh
 ```
 
-Конфиг, плагины и вход при этом сохранятся. Подробности:
+Конфиг, плагины, вход и данные проектов при этом сохранятся. Подробности:
 [UNINSTALL.md](UNINSTALL.md#переустановка-с-нуля).
 
 ### После обновления macOS или brew `agentcell` перестал запускаться
@@ -126,7 +128,7 @@ colima delete --profile agentcell
 ./scripts/install.sh
 ```
 
-Конфиг, плагины и вход сохранятся. Образ и кластеры kind внутри VM удалятся, установщик
+Конфиг, плагины, вход и данные проектов сохранятся. Образ и кластеры kind внутри VM удалятся, установщик
 соберёт образ заново. Перезапуск VM (`agentcell --vm-stop`) здесь не помогает.
 
 Почему так. Colima при создании VM записывает её адрес в настройки DNS внутри VM и потом их не
@@ -177,7 +179,7 @@ for it...` и подождёт). Ваша Colima `default`, Docker Desktop и д
 ### Агент не достучался до интернета, npm или git. Почему и что делать?
 
 Если в конфиге `NET_MODE=whitelist`, закрыто всё, кроме Claude, DNS и того, что вы перечислили
-в `NET_ALLOW`. Тогда не работают `npm install`, `git clone`, WebFetch и скачивание образов
+в `NET_ALLOW` (а DNS по умолчанию отвечает только на эти имена и имена Claude). Тогда не работают `npm install`, `git clone`, WebFetch и скачивание образов
 подами kind. Откройте нужное: [как разрешить адрес](#как-разрешить-адрес-или-имя).
 
 Если режим обычный (`blacklist`), проверьте, не накрывает ли нужный адрес или имя
@@ -217,6 +219,28 @@ NET_ALLOW=10.20.0.0/16
 собирается в сети VM и ограничений не чувствует. Подробно:
 [SECURITY.md](SECURITY.md#сеть-контейнеров-macos).
 
+### Почему имя не находится в `whitelist`?
+
+С v0.5.0 при `NET_MODE=whitelist` DNS отвечает контейнерам только на имена Claude
+(`anthropic.com`, `claude.ai`, `claude.com`), Docker Hub (`docker.io`, `docker.com`,
+`r2.cloudflarestorage.com`), имена из `NET_ALLOW` и служебные имена VM
+(`*.docker.internal`, `*.lima.internal`, `*.colima.internal`). На остальные ответ — «нет такого
+имени». Добавьте имя в `NET_ALLOW` (не должно быть накрыто `NET_DENY`). Если сервис открыт у
+вас по адресу, а программа обращается к нему по имени, тоже добавьте имя — или задайте:
+
+```
+NET_DNS=open
+```
+
+`open` отвечает на все имена, но тогда данные можно вынести в самом DNS-запросе:
+[SECURITY.md](SECURITY.md#dns-в-белом-списке). Пока `NET_DNS` не записан в конфиг, а в
+`NET_ALLOW` только адреса, при запуске печатается предупреждение
+`NET_ALLOW has only addresses: containers cannot look up the names of these services.`
+
+То же касается самого docker в VM: `docker pull` из других реестров (`ghcr.io`,
+`registry.k8s.io`) требует добавить имя реестра в `NET_ALLOW` или задать `NET_DNS=open`.
+Действует это и в отдельных сетях docker, и для подов kind.
+
 ### Сервис на моём Маке (база, dev-сервер) недоступен из контейнера
 
 С v0.3.0 localhost Мака контейнерам закрыт (`HOST_ACCESS=none`). Откройте нужные порты:
@@ -249,24 +273,70 @@ agentcell --dangerously-skip-permissions -p "задача"   # из скрипт
 
 ### Как войти в Claude? Подписка или API-ключ?
 
-При первом запуске `agentcell` предложит войти (подписка) или возьмёт `ANTHROPIC_API_KEY`
-из окружения. Шаги: [QUICKSTART.md](QUICKSTART.md#первый-запуск-и-вход). Ключ передаётся в
-контейнер по имени переменной и не попадает ни в образ, ни в аргументы команды.
+Подписка: один раз выполните `agentcell --login`, вход будет общим для всех проектов. API-ключ:
+экспортируйте `ANTHROPIC_API_KEY` (пока он задан, общий токен из файла не передаётся). Шаги: [QUICKSTART.md](QUICKSTART.md#вход-и-первый-запуск).
+Ключ и токен передаются в контейнер по имени переменной и не попадают ни в образ, ни в
+аргументы команды. Но сам агент их видит.
+
+### Как устроен один вход на все проекты?
+
+`agentcell --login` просит Claude Code выпустить токен подписки на год (`claude setup-token`,
+в отдельном контейнере без проекта). Вы вставляете токен, и он сохраняется в
+`~/.config/agentcell/claude-token`. При каждом запуске `agentcell` передаёт его в контейнер
+переменной `CLAUDE_CODE_OAUTH_TOKEN`. Можно не пользоваться файлом и задать эту переменную
+самому. Через год выполните `agentcell --login` ещё раз.
+
+### Как включить Remote Control или коннекторы claude.ai?
+
+С токеном они не работают. В проекте, где они нужны, выполните внутри сессии `/login`. Этот
+вход останется в хранилище только этого проекта и будет важнее токена из файла. `/logout`
+возвращает к общему входу. Если вы сами задали `CLAUDE_CODE_OAUTH_TOKEN` или
+`ANTHROPIC_API_KEY`, уберите переменную.
+
+### Где мои старые сессии и настройки?
+
+До v0.5.0 все проекты делили одно хранилище `~/.config/agentcell/state`. Теперь у каждого
+проекта своё, в подпапке `projects`. Старые файлы остаются на месте, но не используются, и
+прежних сессий в проектах не видно. Если они не нужны, удалите в `state` всё, кроме папки
+`projects` (там, среди прочего, может лежать старый вход).
+
+Сессии «пропадают» и тогда, когда вы запустили `agentcell` из подпапки, переименовали или
+перенесли папку проекта: для нового пути создаётся новое хранилище. Вернитесь в прежнюю папку
+(`agentcell --projects` покажет, какие пути известны).
+
+### Как продолжить прошлую сессию?
+
+Из той же папки проекта:
+
+```bash
+agentcell --continue                  # последняя сессия проекта
+agentcell --resume                    # выбрать из списка
+agentcell --resume <номер сессии>     # конкретная сессия
+```
+
+Возвращается переписка; файлы остаются такими, как сейчас. По умолчанию Claude Code хранит
+сессии 30 дней.
+
+### Как удалить данные одного проекта?
+
+```bash
+agentcell --projects                  # имя хранилища и папка проекта
+agentcell --project-rm <имя>          # удалит после подтверждения
+```
+
+Удаляются настройки, память и сессии агента. Папка проекта остаётся. Пока сессия этого проекта
+работает, команда откажется.
 
 ### Не получается войти или нужно сменить аккаунт
 
-Удалите хранилище и войдите заново. Вместе с входом удалятся и другие настройки агента в нём
-(например, `git config`):
-
-```bash
-rm -rf ~/.config/agentcell/state
-```
-
-Если вы задавали `AGENTCELL_STATE`, удалите эту папку.
+Выполните `agentcell --login` ещё раз: новый токен заменит старый. Чтобы выйти совсем, удалите
+файл `~/.config/agentcell/claude-token`. Если в каком-то проекте вы входили командой `/login`,
+там выполните `/logout`.
 
 ### Как настроить git (имя и почту) для агента?
 
-Один раз зайдите в контейнер и задайте настройки, они сохранятся в хранилище:
+Зайдите в контейнер из папки проекта и задайте настройки. Они сохранятся в хранилище этого
+проекта, в другом проекте их нужно задать отдельно:
 
 ```bash
 agentcell --shell
@@ -298,10 +368,10 @@ cd ~/путь/к/проекту && AGENTCELL_KIND_CLUSTER=lab agentcell
 ### Чем `uninstall.sh --plugin kind` отличается от `install.sh --without kind`?
 
 Оба удаляют плагин вместе с настройками. `install.sh --without kind` ещё пересобирает образ
-без kubectl, без вопросов; kubeconfig агента остаются в хранилище (их токены со временем
+без kubectl, без вопросов; kubeconfig агента остаются в хранилищах проектов (их токены со временем
 истекают). `uninstall.sh --plugin kind` показывает список, спрашивает подтверждение, сам
 вызывает `install.sh --without kind` (образ тоже пересобирается без kubectl) и дополнительно
-удаляет kubeconfig агента (`<хранилище>/.kube/agentcell-*.config`). Ваши кластеры kind не
+удаляет kubeconfig агента (`state/projects/*/.kube/agentcell-*.config`). Ваши кластеры kind не
 удаляются ни одной командой: как удалить кластер, написано в
 [kind.md](plugins/kind.md#дополнительно).
 
@@ -314,7 +384,8 @@ cd ~/путь/к/проекту && AGENTCELL_KIND_CLUSTER=lab agentcell
 
 ### Может ли агент попасть в боевой кластер или на прод? А я сам с Мака?
 
-Прямо — нет: `~/.kube`, SSH-ключей, других проектов и сокета Docker агент не видит. Но есть
+Прямо — нет: `~/.kube`, SSH-ключей, других проектов и их хранилищ и сокета Docker агент не видит
+(если вы не запустили его из корня папки со всеми проектами). Но есть
 обходные пути, и каждый открывает сам человек или то, что лежит в проекте:
 
 - туннель или прокси на вашем компьютере (`kubectl proxy`, `port-forward`, `ssh -L`);
@@ -342,8 +413,9 @@ NET_DENY=203.0.113.0/24
 ### Что показывает список файлов после сессии и что с ним делать?
 
 Перед сессией и после неё `agentcell` сравнивает файлы проекта, которые потом выполняет ваш
-компьютер уже вне контейнера: настройки и хуки git, `.envrc`, настройки VS Code и Claude Code,
-`.mcp.json` и подобные. Если что-то изменилось, напечатает:
+компьютер уже вне контейнера: настройки и хуки git, `.envrc`, настройки редакторов (VS Code,
+JetBrains, Zed, Cursor) и Claude Code, devcontainer, `.mcp.json`, настройки пакетных менеджеров
+и подобные (список `WATCHED_PATHS` в `scripts/agentcell`). Если что-то изменилось, напечатает:
 
 ```
 WARN: Files that can run code on your computer changed during this session:
@@ -354,13 +426,27 @@ make или редактор в этой папке. Это подсказка, 
 код в список не входят, а если процесс `agentcell` убит (`kill -9`, закрытое окно терминала),
 проверки не будет.
 
+### Что значит предупреждение о kubeconfig?
+
+```
+WARN: This project has kubeconfig files with credentials, and the agent can read them:
+```
+
+Внутри проекта лежит файл доступа к кластеру с настоящим токеном или ключом, и агент может им
+воспользоваться. Если он открывает настоящий кластер, перенесите его из папки проекта. Если это
+учебный кластер, предупреждение можно игнорировать.
+
+Отсутствие предупреждения ничего не гарантирует. Поиск идёт не глубже 4 уровней, только по
+похожим именам (`*.yaml`, `*.yml`, `*.conf`, `*.config`, `config`, `*kubeconfig*`), пропускает
+`node_modules`, `.git` и `vendor` и не находит файлы в JSON и входы через внешние программы.
+
 ### Как проверить, что VM не видит мою домашнюю папку? (macOS)
 
 ```bash
 colima ssh --profile agentcell -- grep /Users /proc/mounts
 ```
 
-Должны быть только папки `PROJECT_DIR` и хранилище. Команда `ls /Users/$USER` внутри VM тоже
+Должны быть только папки `PROJECT_DIR` и папка хранилищ. Команда `ls /Users/$USER` внутри VM тоже
 уместна, но после удаления папки из конфига там может остаться пустой каталог с её именем: он
 не смонтирован и ничего не содержит.
 
@@ -383,6 +469,9 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts
 | `DeadlineExceeded` при сборке образа | Так падала сборка в v0.2.0–v0.2.1, пока macOS ждала ответа в окне доступа docker к связке ключей. Установщик v0.2.2 сначала скачивает базовый образ отдельно и с повторами; если ошибка всё же есть, повторите `./scripts/install.sh`. |
 | Сборка образа падает при скачивании пакетов, а в конфиге `NET_MODE=whitelist` | Так было в v0.3.0. Обновите репозиторий и повторите `./scripts/install.sh`. |
 | `agentcell is NOT updated` | Причина напечатана выше (обычно работающие сессии). Устраните и повторите `./scripts/install.sh`. |
+| `agentcell is NOT updated: agentcell sessions are running.` | Обновление с версии до v0.5.0: завершите все сессии и повторите. |
+| `agentcell is NOT updated: could not ask Docker about running sessions.` | Проверьте, что Docker отвечает, и повторите. |
+| `Moved .../projects to ...: an older version was installed, so the agent could change it.` | Предупреждение: при обновлении с версии до v0.5.0 папка `projects` уже была. Её создал агент, или она осталась после возврата на старую версию, при которой агент мог в неё писать. Папка сохранена как `projects.before-0.5.<время>`; переносите оттуда только то, чему доверяете. |
 | `Another agentcell comes first in PATH` / `... is not in PATH` | Удалите старую копию команды или поставьте папку установки в `PATH` раньше неё; подсказка напечатана ниже. |
 | `Plugin '...' supports only: ...` | Плагин не поддерживает вашу систему (например, kind только на macOS). |
 | `Plugins '...' and '...' cannot be used together` | Два установленных плагина конфликтуют. Уберите один: `./scripts/install.sh --without <имя>`. |
@@ -398,7 +487,7 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts
 | `The config was changed after the VM was set up` | `agentcell --vm-apply`. |
 | `agentcell sessions are running in the VM` | Завершите сессии agentcell и повторите команду. |
 | `Folders '...' overlap` | Папки из `PROJECT_DIR` (или хранилище) пересекаются, в том числе как начало пути: `~/src` и `~/src2`. Оставьте одну папку или переименуйте. |
-| `The agentcell VM sees a folder that is not in the config` | VM настроена не тем способом. Пересоздайте её: `colima delete --profile agentcell`, затем `./scripts/install.sh` (конфиг, плагины и вход сохранятся). |
+| `The agentcell VM sees a folder that is not in the config` | VM настроена не тем способом. Пересоздайте её: `colima delete --profile agentcell`, затем `./scripts/install.sh` (конфиг, плагины, вход и данные проектов сохранятся). |
 | `Failed to start the agentcell VM` | Прочитайте вывод `colima` выше. Попробуйте `agentcell --vm-stop` и запустите снова. |
 | `Could not check the agentcell VM mounts` | Выполните `agentcell --vm-stop` и запустите снова. |
 | `Another agentcell is starting the VM, waiting for it...` | Это нормально: два запуска одновременно, второй ждёт, пока первый поднимет VM. |
@@ -407,14 +496,32 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts
 | `PROJECT_DIR must be an absolute path` / `PROJECT_DIR does not exist` | Укажите существующую папку полным путём (`/Users/...`). |
 | `BLOCK_HOST_ACCESS is ignored since v0.3.0` | Удалите строку из конфига (установщик обычно сам её закомментирует): теперь доступ к Маку задаёт `HOST_ACCESS`. |
 | `AGENTCELL_ALLOW_ANY_DIR is ignored since v0.3.0` | На Linux вместо неё `ALLOW_WIDE_DIR=True` в конфиге. |
-| `AGENTCELL_STATE ... must not ...` | Хранилище видно агенту: выберите для него отдельную папку или уберите переменную. |
+| `AGENTCELL_STATE ... must not ...` | Хранилища видны агенту: выберите для них отдельную папку или уберите переменную. |
 | `... works only on macOS` | Команды `--vm-*` есть только на macOS: на Linux VM нет. |
+
+### Вход и хранилища проектов
+
+| Сообщение или симптом | Что делать |
+|---|---|
+| `This project has no Claude login yet: sign in here, or run 'agentcell --login' once for all projects.` | Подсказка, не ошибка: общего входа нет. Выполните `agentcell --login` или войдите в самой сессии. |
+| `--login needs a terminal.` | Запустите `agentcell --login` в обычном терминале, не из скрипта или пайпа. |
+| `Claude did not issue a token. Nothing was changed.` | Прочитайте вывод выше, проверьте интернет и повторите. |
+| `This does not look like a token (sk-ant-oat...). Nothing was changed.` | Скопируйте токен целиком и повторите `agentcell --login`. |
+| `Expected a project name from 'agentcell --projects', got '...'` | `--project-rm` принимает имя хранилища из `agentcell --projects`, а не путь. |
+| `There is no project '...'. See: agentcell --projects` | Такого хранилища нет. |
+| `A session of this project is running. Finish it and repeat the command.` | Завершите сессию этого проекта. |
+| `Could not ask Colima whether the VM is running. Nothing was deleted.` | Проверьте, что `colima list` работает, и повторите команду. |
+| `Could not ask Docker whether this project is running. Nothing was deleted.` | Проверьте, что Docker отвечает (на macOS — `agentcell --vm-status`), и повторите. |
+| `'...' is a symbolic link, refusing to use it.` | agentcell не создаёт ссылок в папке хранилищ. Удалите ссылку командой из сообщения. |
+| `No terminal to ask for confirmation.` | `--project-rm` спрашивает подтверждение: запустите в терминале. |
+| `This project has kubeconfig files with credentials, and the agent can read them` | Предупреждение: [что значит](#что-значит-предупреждение-о-kubeconfig). |
 
 ### Запуск из папки
 
 | Сообщение или симптом | Что делать |
 |---|---|
 | `... is too wide: ...` | Это домашняя папка, `/` или папка с ключами. Перейдите в папку проекта; на свой риск — `ALLOW_WIDE_DIR=True` в конфиге. |
+| `... is too wide: it overlaps '...' (agentcell's own data)` | Папка пересекается с конфигом agentcell или хранилищами, где лежат токен входа и данные всех проектов. Перейдите в папку проекта. |
 | `Folder '...' is not inside any PROJECT_DIR` | Допишите папку в конфиг и выполните `agentcell --vm-apply`. |
 | `... is inside PROJECT_DIR ..., but the path is written differently` | `cd` в папку, набрав путь так же, как в конфиге (регистр букв, без `/System/Volumes/Data`). |
 | `... is a PROJECT_DIR root without .git: the agent will see every folder inside it` | Предупреждение. Чтобы агент видел один проект, перейдите в папку этого проекта. |
@@ -425,15 +532,17 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts
 
 | Сообщение или симптом | Что делать |
 |---|---|
-| `Could not set the network rules in the agentcell VM` | Правила не встали, поэтому запуск отменён; причина и совет напечатаны ниже. Обычно помогает `agentcell --vm-stop` и новый запуск. Если в причине `Installing ipset`, проверьте интернет; если `DNS names need the dnsmasq` или `DNS rules` — уберите имена из списков. |
+| `Could not set the network rules in the agentcell VM` | Правила не встали, поэтому запуск отменён; причина и совет напечатаны ниже. Обычно помогает `agentcell --vm-stop` и новый запуск. Если в причине `Installing ipset`, проверьте интернет; если `DNS rules` — уберите имена из списков; если `DNS names need the dnsmasq` или `The DNS server for containers does not work in the VM` — уберите имена из списков, а в `whitelist` ещё задайте `NET_DNS=open`; если `NET_DNS=strict needs Docker to run as docker.service` — задайте `NET_DNS=open`. |
 | `... but the VM no longer has this address` | Адрес VM сменился после обновления (macOS, brew, Colima или Lima), DNS в VM не работает. Пересоздайте VM: [после обновления macOS или brew](#после-обновления-macos-или-brew-agentcell-перестал-запускаться). |
 | `NET_DENY=... would block Claude itself` | Запрет накрывает адреса или имя Claude. Сузьте или уберите его. |
 | `... has a bad value` (или `bad IPv4`, `bad IPv6`, `not a URL`) | В `NET_DENY` и `NET_ALLOW` допустимы адреса и подсети IPv4 и IPv6 и DNS-имена с точкой: без `*.`, `https://` и порта. |
 | `... is a name of the VM itself` | Имена `*.docker.internal`, `*.lima.internal`, `*.colima.internal` в списках не действуют: доступ к Маку задаётся `HOST_ACCESS`. |
 | `A test container could not reach https://api.anthropic.com` | Предупреждение после `--vm-apply`: нет интернета или ограничения сети мешают Claude. |
+| `NET_DNS must be strict or open, got '...'` | Исправьте значение в конфиге. |
+| `NET_ALLOW has only addresses: containers cannot look up the names of these services.` | Предупреждение: добавьте имена в `NET_ALLOW` или запишите `NET_DNS=strict` (оставить так) либо `NET_DNS=open`. |
 | `NET_ALLOW is used only with NET_MODE=whitelist` | Предупреждение: в `blacklist` `NET_ALLOW` не действует. |
 | `Network settings are not supported on Linux yet` | Уберите сетевые ключи из конфига. |
-| В контейнере не резолвится имя | Оно или его родительское имя есть в `NET_DENY`. После изменения списков поды kind видят новое через 30 секунд. |
+| В контейнере не резолвится имя | Оно или его родительское имя есть в `NET_DENY`, либо это `whitelist` и имени нет в `NET_ALLOW` ([подробнее](#почему-имя-не-находится-в-whitelist)). После изменения списков поды kind видят новое через 30 секунд. |
 | Из контейнера не открывается сервис на Маке | С v0.3.0 он закрыт по умолчанию: добавьте `HOST_ACCESS=<порт>` в конфиг. |
 
 ### Плагин kind
