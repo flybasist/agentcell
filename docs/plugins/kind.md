@@ -144,7 +144,7 @@ DOCKER_CONTEXT=colima-agentcell kind delete cluster --name lab \
 3. При `AGENTCELL_KIND_ADMIN=1` добавляет ClusterRoleBinding `agentcell-cluster-admin` и
    печатает предупреждение; без неё удаляет эту привязку (права пропадают сразу).
 4. Выпускает токен ServiceAccount на `KIND_TOKEN_TTL` и пишет kubeconfig
-   `~/.config/agentcell/state/.kube/agentcell-lab.config` (права 600): адрес
+   `~/.config/agentcell/state/projects/<проект>/.kube/agentcell-lab.config` (права 600): адрес
    `https://lab-control-plane:6443`, сертификат CA кластера, токен. Сертификат
    администратора кластера туда не попадает.
 5. Подключает контейнер к сети ноды (`plugin_add_network`) и передаёт
@@ -152,8 +152,8 @@ DOCKER_CONTEXT=colima-agentcell kind delete cluster --name lab \
 
 Отдельный файл на кластер и переменная `KUBECONFIG` нужны, чтобы параллельные сессии с
 разными кластерами не перезаписывали друг другу доступ. В сессии без плагина переменной
-нет и контейнер не в сети кластера, но старые файлы остаются в хранилище, пока не истекут
-их токены (`KIND_TOKEN_TTL`). Если папка `.kube` в хранилище подменена ссылкой, плагин
+нет и контейнер не в сети кластера, но старые файлы остаются в хранилище проекта; их токены
+действуют не дольше `KIND_TOKEN_TTL`. Если папка `.kube` в хранилище подменена ссылкой, плагин
 откажется писать.
 
 Права администратора кластера остаются у плагина на хосте: он работает с кластером через
@@ -171,7 +171,7 @@ DOCKER_CONTEXT=colima-agentcell kind delete cluster --name lab \
   Security снять не может. Привилегированные поды, `hostPath` и `hostNetwork` отклоняются.
 - **cluster-admin.** Ноды kind — привилегированные контейнеры. Агент с правами cluster-admin
   может создать под с доступом к ноде и из неё выйти в VM agentcell. Там он увидит все
-  `PROJECT_DIR` и хранилище и сможет удалить сетевые правила, а значит, достать до localhost
+  `PROJECT_DIR` и хранилища всех проектов и сможет удалить сетевые правила, а значит, достать до localhost
   Мака — в том числе до вашего `kubectl proxy` или туннеля в боевой кластер
   ([SECURITY.md](../SECURITY.md), случай 3).
   - Поэтому таких прав по умолчанию нет. Нужны **оба** разрешения: `ALLOW_ADMIN=True` в
@@ -183,8 +183,9 @@ DOCKER_CONTEXT=colima-agentcell kind delete cluster --name lab \
     из `PROJECT_DIR`; после работы верните `ALLOW_ADMIN=False`.
 - **Сеть.** Поды кластера ходят в сеть через ту же VM, поэтому `HOST_ACCESS`, `NET_DENY` и
   `NET_MODE` (см. [SECURITY.md](../SECURITY.md)) действуют и на них, в том числе DNS-имена в
-  списках. После изменения имён поды ещё до 30 секунд могут получать старый ответ из кэша
-  CoreDNS.
+  списках и `NET_DNS`. После изменения имён поды ещё до 30 секунд могут получать старый ответ
+  из кэша CoreDNS. В `whitelist` со `strict` docker в VM сам находит только разрешённые имена:
+  [DNS в белом списке](../SECURITY.md#dns-в-белом-списке).
 
 ## Частые проблемы
 

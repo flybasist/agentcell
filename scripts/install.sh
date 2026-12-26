@@ -13,7 +13,7 @@
 #      (~/.config/agentcell/install-record, его читает scripts/uninstall.sh);
 #   6. только macOS: находит образ agentcell от v0.1.0 в других docker-контекстах и
 #      предлагает его удалить.
-# Вход в аккаунт и настройки (хранилище) при обновлении не трогаются.
+# Токен входа и хранилища проектов при обновлении не трогаются.
 #
 # Использование:
 #   ./scripts/install.sh                        установить или обновить
@@ -283,10 +283,15 @@ check_environment() {
 
 # --- Конфиг (только macOS) ---------------------------------------------------------------
 
-# Пишет конфиг. Аргументы: память VM (ГиБ), затем папки проектов.
+# Что открыть в белом списке, если его включили при установке: реестры пакетов и GitHub. Имя
+# открывает и свои поддомены (api.github.com, raw.githubusercontent.com).
+WHITELIST_NAMES="registry.npmjs.org pypi.org files.pythonhosted.org github.com githubusercontent.com proxy.golang.org sum.golang.org"
+
+# Пишет конфиг. Аргументы: память VM (ГиБ), режим сети (blacklist или whitelist), затем папки
+# проектов.
 write_config() {
-    local memory="$1" dir
-    shift
+    local memory="$1" net_mode="$2" dir name
+    shift 2
     mkdir -p "$CONFIG_DIR"
     {
         cat <<'EOF'
@@ -319,7 +324,7 @@ HOST_ACCESS=none
 # blacklist — открыто всё, кроме адресов из NET_DENY.
 # whitelist — закрыто всё, кроме адресов Claude (встроены в agentcell), DNS и NET_ALLOW.
 #             npm install, git clone и скачивание образов подами не работают без NET_ALLOW.
-NET_MODE=blacklist
+NET_MODE=$net_mode
 
 # Куда контейнерам нельзя никогда (в обоих режимах): адреса и подсети IPv4 и IPv6 или
 # DNS-имена (вместе с поддоменами), по строке на значение или через запятую. Запрет имени
@@ -332,6 +337,18 @@ NET_MODE=blacklist
 # Только для whitelist: что открыть дополнительно. Имя открывает свои адреса IPv4.
 #NET_ALLOW=10.20.0.0/16
 #NET_ALLOW=registry.npmjs.org
+EOF
+        if [ "$net_mode" = "whitelist" ]; then
+            for name in $WHITELIST_NAMES; do
+                echo "NET_ALLOW=$name"
+            done
+        fi
+        cat <<'EOF'
+
+# Только для whitelist: на какие DNS-имена отвечать контейнерам. strict — только на имена
+# Claude, Docker Hub и NET_ALLOW (иначе данные можно вынести в самом DNS-запросе), open — на
+# все. По умолчанию strict.
+#NET_DNS=open
 
 # --- На свой риск ---------------------------------------------------------------------------
 
@@ -398,6 +415,26 @@ print_changes_040() {
     echo "        Add your IPv6 addresses to NET_DENY in $CONFIG_FILE"
 }
 
+# Успех, если установленная команда — agentcell старше v0.5.0 (без хранилищ проектов).
+is_before_050_launcher() {
+    [ -f "$1" ] \
+        && grep -qF 'IMAGE="${AGENTCELL_IMAGE:-agentcell}"' "$1" \
+        && ! grep -q '^PROJECTS_DIR=' "$1"
+}
+
+# Что меняется в поведении при обновлении на v0.5.0.
+print_changes_050() {
+    echo ""
+    warn "Behaviour changed in v0.5.0 (details: docs/QUICKSTART.md, section about updating):"
+    echo "      - Every project now has its own settings, memory and sessions."
+    echo "        Sign in once for all projects: agentcell --login"
+    echo "      - Old sessions and settings are kept in $STATE_DIR, but agentcell does not use them."
+    if [ "$PLATFORM" = "macos" ] && grep -qE '^[[:space:]]*NET_MODE=whitelist' "$CONFIG_FILE" 2>/dev/null; then
+        echo "      - NET_MODE=whitelist: containers can look up only the names of Claude and NET_ALLOW."
+        echo "        To allow all DNS names as before, set NET_DNS=open in $CONFIG_FILE"
+    fi
+}
+
 # Настройка BLOCK_HOST_ACCESS из v0.2.x больше не действует: комментируем её, чтобы
 # agentcell не предупреждал о ней при каждом запуске. Остальные строки не меняются.
 retire_block_host_access() {
@@ -423,10 +460,10 @@ config_is_valid() {
 
 # Папок проектов в конфиге нет: создаём конфиг из флагов или вопросами в терминале.
 create_config() {
-    local dirs=() dir memory
+    local dirs=() dir memory net_mode=blacklist
 
     if [ "${#CLI_PROJECT_DIRS[@]}" -gt 0 ]; then
-        write_config "${CLI_VM_MEMORY:-$DEFAULT_VM_MEMORY}" "${CLI_PROJECT_DIRS[@]}"
+        write_config "${CLI_VM_MEMORY:-$DEFAULT_VM_MEMORY}" "$net_mode" "${CLI_PROJECT_DIRS[@]}"
         config_is_valid || { rm -f "$CONFIG_FILE"; die "Fix --project-dir and run the script again."; }
         info "Created the config: $CONFIG_FILE"
         return
@@ -450,7 +487,15 @@ create_config() {
         if [ -z "$memory" ]; then
             read -r -p "VM memory in GiB [$DEFAULT_VM_MEMORY]: " memory || true
         fi
-        write_config "${memory:-$DEFAULT_VM_MEMORY}" "${dirs[@]}"
+        echo
+        echo "By default the agent can reach the whole network, except services on this Mac (localhost)."
+        echo "You can close it and leave open only Claude, GitHub and the npm, PyPI and Go registries."
+        echo "Other sites and private servers will not work until you add them to NET_ALLOW."
+        net_mode=blacklist
+        if ask_yes_no "Close the network except Claude, GitHub and package registries?"; then
+            net_mode=whitelist
+        fi
+        write_config "${memory:-$DEFAULT_VM_MEMORY}" "$net_mode" "${dirs[@]}"
         if config_is_valid; then
             info "Created the config: $CONFIG_FILE (change it later and run: agentcell --vm-apply)"
             return
@@ -612,6 +657,10 @@ fi
 UPGRADE_FROM_010=0
 UPGRADE_FROM_OLD=0
 UPGRADE_FROM_03X_DENY=0
+UPGRADE_FROM_BEFORE_050=0
+if is_before_050_launcher "$BIN_DIR/agentcell"; then
+    UPGRADE_FROM_BEFORE_050=1
+fi
 if is_before_030_launcher "$BIN_DIR/agentcell"; then
     UPGRADE_FROM_OLD=1
 fi
@@ -620,9 +669,9 @@ if [ "$PLATFORM" = "macos" ] && is_03x_with_deny "$BIN_DIR/agentcell"; then
 fi
 if [ "$PLATFORM" = "macos" ] && is_v010_launcher "$BIN_DIR/agentcell"; then
     UPGRADE_FROM_010=1
-    info "Found agentcell v0.1.0: upgrading. Your login and settings are kept."
+    info "Found agentcell v0.1.0: upgrading. Your config is kept."
 elif [ -f "$BIN_DIR/agentcell" ]; then
-    info "Updating agentcell. Your login and settings are kept."
+    info "Updating agentcell. Your config and project data are kept."
 fi
 
 # --- Конфиг (только macOS) ------------------------------------------------------------------
@@ -643,6 +692,34 @@ fi
 # --- VM ------------------------------------------------------------------------------------
 
 if [ "$PLATFORM" = "macos" ]; then
+    DOCKER_CMD=(docker --context "$DOCKER_CONTEXT_NAME")
+else
+    DOCKER_CMD=(docker)
+fi
+
+# До v0.5.0 контейнер видел всю папку хранилища. Пока такая сессия работает, её агент видел бы
+# и новые хранилища проектов, поэтому сначала её надо завершить. Проверка идёт до --vm-apply:
+# он уже меняет сетевые правила. Если VM не работает, сессий нет.
+if [ "$UPGRADE_FROM_BEFORE_050" = "1" ]; then
+    vm_state=Running
+    if [ "$PLATFORM" = "macos" ]; then
+        vm_list="$(colima list </dev/null 2>/dev/null)" \
+            || die "agentcell is NOT updated: could not ask Colima about the VM."
+        vm_state="$(awk '$1 == "agentcell" { print $2 }' <<<"$vm_list")"
+    fi
+    if [ "$vm_state" = "Running" ]; then
+        # По образу и по домашней папке агента: после пересборки образа старые сессии по его
+        # имени уже не находятся.
+        for filter in "ancestor=$IMAGE" "volume=/home/agent"; do
+            running="$("${DOCKER_CMD[@]}" ps -q --filter "$filter")" \
+                || die "agentcell is NOT updated: could not ask Docker about running sessions."
+            [ -z "$running" ] || die "agentcell is NOT updated: agentcell sessions are running." \
+                "Finish them and run ./scripts/install.sh again."
+        done
+    fi
+fi
+
+if [ "$PLATFORM" = "macos" ]; then
     # VM создаёт и проверяет сам скрипт запуска из репозитория: логика VM живёт в одном месте.
     # Это первый шаг, который может не получиться из-за работающих сессий, поэтому он идёт
     # раньше замены плагинов и команды: при неудаче остаётся прежняя установка целиком.
@@ -650,9 +727,14 @@ if [ "$PLATFORM" = "macos" ]; then
         || die "agentcell is NOT updated." \
             "Fix the problem above (for example, finish running agentcell sessions)" \
             "and run ./scripts/install.sh again."
-    DOCKER_CMD=(docker --context "$DOCKER_CONTEXT_NAME")
-else
-    DOCKER_CMD=(docker)
+fi
+
+# Папки projects у версий до v0.5.0 не было. Если она есть, её создал агент или она осталась
+# после возврата на старую версию, когда агент мог в неё писать: доверять ей нельзя.
+if [ "$UPGRADE_FROM_BEFORE_050" = "1" ] && { [ -e "$STATE_DIR/projects" ] || [ -L "$STATE_DIR/projects" ]; }; then
+    aside="$STATE_DIR/projects.before-0.5.$(date +%Y%m%d%H%M%S)"
+    mv "$STATE_DIR/projects" "$aside"
+    warn "Moved $STATE_DIR/projects to $aside: an older version was installed, so the agent could change it."
 fi
 
 # --- Образ ------------------------------------------------------------------------------------
@@ -775,8 +857,14 @@ fi
 if [ "$UPGRADE_FROM_03X_DENY" = "1" ]; then
     print_changes_040
 fi
+if [ "$UPGRADE_FROM_BEFORE_050" = "1" ]; then
+    print_changes_050
+fi
 
 echo ""
+if [ ! -s "$CONFIG_DIR/claude-token" ]; then
+    echo "Sign in to Claude once for all projects: agentcell --login"
+fi
 echo "Done. cd into a project folder and run: agentcell"
 for name in $FINAL; do
     echo "      plugin $name: see docs/plugins/$name.md"

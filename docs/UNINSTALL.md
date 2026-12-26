@@ -3,8 +3,8 @@
 Из папки репозитория, для любой установленной версии:
 
 ```bash
-./scripts/uninstall.sh                 # всё, включая вход в аккаунт Claude
-./scripts/uninstall.sh --keep-state    # всё, кроме хранилища: для переустановки без нового входа
+./scripts/uninstall.sh                 # всё, включая вход в Claude и данные всех проектов
+./scripts/uninstall.sh --keep-state    # всё, кроме хранилищ и токена входа: для переустановки
 ./scripts/uninstall.sh --plugin kind   # только плагин kind, agentcell остаётся
 ```
 
@@ -21,12 +21,12 @@ agentcell, он откажется: завершите их. Если стави
 |---|---|
 | VM Colima `agentcell` со всем содержимым: образ, кластеры kind в ней, диск данных; её docker-контекст `colima-agentcell` | имя профиля |
 | Команда `agentcell` (`~/bin/agentcell`, путь из записи установщика, `BIN_DIR` или первая в `PATH`) | файл действительно скрипт agentcell; чужой файл с тем же именем остаётся |
-| Папка `~/.config/agentcell`: конфиг, плагины и их настройки, служебные файлы, хранилище (с `--keep-state` хранилище остаётся) | папка agentcell |
+| Папка `~/.config/agentcell`: конфиг, плагины и их настройки, служебные файлы, токен входа, хранилища проектов (с `--keep-state` хранилища и токен остаются) | папка agentcell |
 | macOS: образ `agentcell` от v0.1.0 в других docker-контекстах (обычно Colima `default`). Linux: образ `agentcell` | точка входа `claude`; проверяются только работающие локальные контексты, остальные скрипт перечислит с командой для удаления |
 
 С `--plugin kind`: файлы и настройки плагина, образ пересобирается без kubectl
 (`./scripts/install.sh --without kind`), удаляются kubeconfig агента
-(`<хранилище>/.kube/agentcell-*.config`). Ваши кластеры kind остаются: вы создавали их сами,
+(`state/projects/*/.kube/agentcell-*.config`, а также старые в `state/.kube`). Ваши кластеры kind остаются: вы создавали их сами,
 скрипт покажет команду для их удаления.
 
 ## Что не трогается
@@ -40,7 +40,7 @@ agentcell, он откажется: завершите их. Если стави
 - строку `export PATH="$HOME/bin:$PATH"` в `~/.zshrc`, если добавляли её ради agentcell;
 - кластеры kind, созданные не в VM agentcell (без `DOCKER_CONTEXT=colima-agentcell`): найти
   `kind get clusters`, удалить `kind delete cluster --name <кластер>`;
-- хранилище вне `~/.config/agentcell` (`AGENTCELL_STATE`);
+- папку хранилищ вне `~/.config/agentcell` (`AGENTCELL_STATE`);
 - `~/.kube`, другие профили Colima, папку репозитория;
 - на Linux — базовый образ `node:24`: его скачивает установщик, но им могут пользоваться и
   другие проекты (`docker rmi node:24`, если не нужен). На macOS он лежит в VM agentcell и
@@ -57,8 +57,13 @@ agentcell, он откажется: завершите их. Если стави
 ```
 
 `--keep-state` удаляет и конфиг, и плагины: установщик заново спросит папки проектов, плагины
-поставьте снова (`./scripts/install.sh --with kind`). Входить в аккаунт заново не нужно.
+поставьте снова (`./scripts/install.sh --with kind`). Входить в аккаунт заново не нужно, данные
+проектов сохраняются. Токен, выпущенный `agentcell --login`, при полном удалении удаляется с
+компьютера, но сам остаётся действующим до конца срока.
+
+Данные одного проекта, не удаляя agentcell: `agentcell --project-rm <имя>`
+([FAQ.md](FAQ.md#как-удалить-данные-одного-проекта)).
 
 Если нужно только пересоздать VM (например, при ошибке `The agentcell VM sees a folder
 that is not in the config`), удалять всё не нужно: `colima delete --profile agentcell`, затем
-`./scripts/install.sh` — конфиг, плагины и вход сохранятся.
+`./scripts/install.sh` — конфиг, плагины, вход и данные проектов сохранятся.

@@ -17,8 +17,8 @@
 #
 # Использование:
 #   ./scripts/uninstall.sh                  удалить всё, включая вход в аккаунт
-#   ./scripts/uninstall.sh --keep-state     удалить всё, кроме хранилища (для переустановки:
-#                                           входить в аккаунт заново не придётся)
+#   ./scripts/uninstall.sh --keep-state     удалить всё, кроме хранилищ проектов и токена входа
+#                                           (для переустановки: входить заново не придётся)
 #   ./scripts/uninstall.sh --plugin kind    убрать только плагин kind (agentcell остаётся)
 #   ./scripts/uninstall.sh --yes            не спрашивать подтверждения (для скриптов)
 set -euo pipefail
@@ -26,6 +26,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG_DIR="$HOME/.config/agentcell"
 RECORD_FILE="$CONFIG_DIR/install-record"   # что и куда поставил scripts/install.sh
+TOKEN_FILE="$CONFIG_DIR/claude-token"      # токен входа (agentcell --login)
 
 # Должно совпадать с VM_PROFILE и DOCKER_CONTEXT_NAME в scripts/agentcell.
 VM_PROFILE="agentcell"
@@ -59,7 +60,7 @@ usage() {
 Usage: ./scripts/uninstall.sh [options]
 
   (no options)        remove agentcell completely, including your Claude login
-  --keep-state        remove everything except the state folder (login is kept for a reinstall)
+  --keep-state        keep the state folder and your Claude login for a reinstall, remove the rest
   --plugin <name>     remove only this plugin, keep agentcell (e.g. --plugin kind)
   --yes               do not ask for confirmation
 
@@ -98,11 +99,16 @@ confirm() {
 }
 
 # Удаляет kubeconfig агента от плагина kind (они ведут в кластеры, которые больше не нужны).
-# Если .kube в хранилище — ссылка (агент мог её подменить), не идём по ней: иначе удалили бы
-# файлы где-то на хосте.
+# Они лежат в хранилище каждого проекта, а до v0.5.0 лежали в общем ($1). Если .kube — ссылка
+# (агент мог её подменить), не идём по ней: иначе удалили бы файлы где-то на хосте.
 remove_agent_kubeconfigs() {
-    [ -d "$1/.kube" ] && [ ! -L "$1/.kube" ] || return 0
-    rm -f "$1"/.kube/agentcell-*.config
+    local dir
+    [ ! -L "$1/projects" ] || return 0
+    for dir in "$1" "$1"/projects/*; do
+        [ ! -L "$dir" ] || [ "$dir" = "$1" ] || continue
+        [ -d "$dir/.kube" ] && [ ! -L "$dir/.kube" ] || continue
+        rm -f "$dir"/.kube/agentcell-*.config
+    done
 }
 
 # Ищет наш образ в docker-контекстах с локальным сокетом. Печатает строки «found <контекст>»
@@ -171,7 +177,7 @@ if [ "$MODE" = "plugin" ]; then
     echo "  - its files and settings: $CONFIG_DIR/plugins/$PLUGIN"
     echo "  - the image is rebuilt without the plugin's tools (./scripts/install.sh --without $PLUGIN)"
     if [ "$PLUGIN" = "kind" ]; then
-        echo "  - the agent's kubeconfig files: $STATE_DIR/.kube/agentcell-*.config"
+        echo "  - the agent's kubeconfig files: agentcell-*.config in $STATE_DIR"
         if [ "$PLATFORM" = "macos" ] && [ "$(profile_state "$VM_PROFILE")" = "Running" ]; then
             clusters="$( { docker --context "$DOCKER_CONTEXT_NAME" ps -a --filter label=io.x-k8s.kind.cluster \
                 --format '{{.Label "io.x-k8s.kind.cluster"}}' 2>/dev/null || true; } | sort -u | tr '\n' ' ')"
@@ -279,9 +285,9 @@ for file in "${LAUNCHERS[@]:-}"; do
 done
 if [ -d "$CONFIG_DIR" ]; then
     if [ "$MODE" = "full" ]; then
-        echo "  - $CONFIG_DIR: config, plugins, service files and the state folder (your Claude login)"
+        echo "  - $CONFIG_DIR: config, plugins, service files, your Claude login and the data of all projects (sessions, settings)"
     else
-        echo "  - $CONFIG_DIR except the state folder: config (project folders), plugins and their settings, service files"
+        echo "  - $CONFIG_DIR except the state folder and your Claude login: config (project folders), plugins and their settings, service files"
     fi
     FOUND=1
 fi
@@ -357,11 +363,15 @@ done
 
 if [ -d "$CONFIG_DIR" ]; then
     if [ "$MODE" = "full" ]; then
+        # Папки без права записи (так хранит модули Go) иначе не удалить.
+        chmod -R u+rwX "$CONFIG_DIR" 2>/dev/null || true
         rm -rf "${CONFIG_DIR:?}"
     else
-        # Всё, кроме хранилища: пропускаем папку, которая им является или его содержит.
+        # Всё, кроме токена входа и хранилища: пропускаем папку, которая им является или его
+        # содержит.
         for entry in "$CONFIG_DIR"/* "$CONFIG_DIR"/.[!.]*; do
             [ -e "$entry" ] || [ -L "$entry" ] || continue
+            [ "$entry" != "$TOKEN_FILE" ] || continue
             case "$STATE_DIR/" in
                 "$entry"/*) continue ;;
             esac
@@ -383,7 +393,7 @@ done
 
 echo
 if [ "$MODE" = "keep-state" ]; then
-    info "agentcell is removed, your login is kept. To install again: ./scripts/install.sh"
+    info "agentcell is removed, your login and project data are kept. To install again: ./scripts/install.sh"
 else
     info "agentcell is removed."
 fi

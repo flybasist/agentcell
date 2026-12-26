@@ -8,6 +8,11 @@
 #   agentcell --shell         bash внутри контейнера (настроить git, посмотреть, что внутри)
 #   agentcell <флаги>         всё остальное уходит в claude как есть
 #
+# Вход и хранилища проектов:
+#   agentcell --login             войти в Claude один раз для всех проектов
+#   agentcell --projects          показать хранилища проектов
+#   agentcell --project-rm <имя>  удалить хранилище проекта (имя — из --projects)
+#
 # Только macOS — управление собственной VM Colima (профиль agentcell):
 #   agentcell --vm-status     состояние VM, папки из конфига, сессии в VM и плагины
 #   agentcell --vm-stop       остановить VM (освободить память); следующий запуск поднимет её сам
@@ -32,12 +37,14 @@ IMAGE="${AGENTCELL_IMAGE:-agentcell}"
 CONFIG_DIR="$HOME/.config/agentcell"
 CONFIG_FILE="$CONFIG_DIR/config"
 STATE_DIR="${AGENTCELL_STATE:-$CONFIG_DIR/state}"
+PROJECTS_DIR="$STATE_DIR/projects"  # хранилища проектов (см. раздел «Хранилища проектов»)
+TOKEN_FILE="$CONFIG_DIR/claude-token"   # токен входа, общий для проектов (agentcell --login)
 PLUGINS_DIR="$CONFIG_DIR/plugins"   # установленные плагины (см. раздел «Плагины»)
 PLUGIN_NAMES=""                     # имена загруженных плагинов через пробел
 
 # Пути внутри контейнера. Больше на хосте ничего контейнеру не видно.
 CELL_WORKDIR="/workspace"   # сюда монтируется проект
-CELL_HOME="/home/agent"     # сюда монтируется хранилище (вход в аккаунт, настройки)
+CELL_HOME="/home/agent"     # сюда монтируется хранилище проекта (настройки, память, сессии)
 
 # --- Только macOS: собственная VM Colima ---------------------------------------
 
@@ -66,6 +73,7 @@ NET_DENY_NAMES=""      # DNS-имена (вместе с поддоменами)
 NET_ALLOW=""
 NET_ALLOW6=""
 NET_ALLOW_NAMES=""
+NET_DNS=strict         # strict — в whitelist отвечать только на разрешённые имена; open — на все
 HOST_ACCESS=none       # сервисы на localhost Мака: none, all или порты через запятую
 NET_KEYS_SET=""        # какие сетевые ключи есть в конфиге (на Linux они не поддерживаются)
 
@@ -76,6 +84,14 @@ NET_KEYS_SET=""        # какие сетевые ключи есть в кон
 CLAUDE_NETS="160.79.104.0/23 153.61.224.0/22"
 CLAUDE_NETS6="2607:6bc0::/48"
 CLAUDE_NAMES="api.anthropic.com claude.ai claude.com platform.claude.com mcp-proxy.anthropic.com"
+# Домены, на имена которых DNS отвечает при NET_DNS=strict (вместе с поддоменами). Адреса они не
+# открывают: это по-прежнему делают CLAUDE_NETS.
+CLAUDE_DOMAINS="anthropic.com claude.ai claude.com"
+# Домены Docker Hub: через тот же DNS-сервер имена ищет сам docker (docker pull, kind create).
+# Контейнерам адреса Docker Hub по-прежнему закрыты.
+DOCKER_DOMAINS="docker.io docker.com r2.cloudflarestorage.com"
+# Служебные имена, на которые отвечает dnsmasq самой VM: адрес Мака и адрес VM.
+VM_DOMAINS="colima.internal docker.internal lima.internal"
 
 # Префиксы IPv6, внутри которых спрятаны адреса IPv4 (NAT64, 6to4, Teredo): через них можно
 # было бы обойти запрет IPv4, поэтому при любых ограничениях они закрыты.
@@ -89,6 +105,15 @@ VM_SERVICE_NETS="192.168.5.0/24 172.17.0.0/16 172.18.0.0/16"
 DNS_SET="agentcell-names"
 DNS_SET_TIMEOUT=600
 DNS_CONF_FILE="/etc/dnsmasq.d/zz-agentcell.conf"   # наш файл настроек dnsmasq в VM
+
+# Отдельный DNS-сервер для контейнеров (NET_DNS=strict): служба в VM, её порт и настройки.
+STRICT_DNS_UNIT="agentcell-dns"
+STRICT_DNS_PORT=5453
+STRICT_DNS_CONF="/run/agentcell-dns.conf"
+
+# Пределы контейнера агента (объяснение — у DOCKER_ARGS).
+PIDS_LIMIT=4096
+OOM_SCORE=500
 
 # Переменные прокси, которые docker умеет сам подставлять в контейнер из ~/.docker/config.json.
 PROXY_VARS="HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy ftp_proxy no_proxy all_proxy"
@@ -130,10 +155,21 @@ dkr() {
     fi
 }
 
-# Печатает настоящий путь папки (без символических ссылок) или пустую строку,
-# если папки нет.
+# Контрольная сумма SHA-256 того, что пришло на стандартный ввод. На macOS есть shasum, на
+# Linux — sha256sum.
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | cut -d' ' -f1
+    else
+        shasum -a 256 | cut -d' ' -f1
+    fi
+}
+
+# Печатает настоящий путь папки (без символических ссылок) или пустую строку, если папки нет.
+# Именно /bin/pwd: встроенная pwd оставляет регистр букв, каким его набрали (cd myapp вместо
+# MyApp), и у одной папки на macOS оказалось бы два хранилища.
 real_dir() {
-    (cd "$1" 2>/dev/null && pwd -P) || true
+    (cd "$1" 2>/dev/null && /bin/pwd -P) || true
 }
 
 # Успех, если путь $1 совпадает с $2 или лежит внутри него.
@@ -218,6 +254,16 @@ wide_reason() {
             return 0
         fi
     done
+    # Своя папка agentcell может лежать не в ~/.config, а за ссылкой (так делают с dotfiles), а
+    # хранилище — где угодно: в них конфиг, токен входа и данные других проектов.
+    for name in "$CONFIG_DIR" "$STATE_DIR"; do
+        secret="$(real_dir "$name")"
+        [ -n "$secret" ] || continue
+        if dir_contains "$dir" "$secret" || lies_inside "$dir" "$secret"; then
+            echo "it overlaps '$name' (agentcell's own data)"
+            return 0
+        fi
+    done
     # Linux без VM: сокет Docker в контейнере — это полный доступ к компьютеру.
     if ! is_mac; then
         for sock in /run/docker.sock /var/run/docker.sock ${XDG_RUNTIME_DIR:+"$XDG_RUNTIME_DIR/docker.sock"}; do
@@ -289,6 +335,9 @@ check_state_dir() {
             die "AGENTCELL_STATE ($STATE_REAL) must not overlap $CONFIG_DIR (only $own is allowed there)."
         fi
     fi
+    # В хранилищах лежат переписка и входы, сделанные в проектах: закрываем от других
+    # пользователей. Только теперь, когда ясно, что папка подходящая.
+    chmod 700 "$STATE_REAL" 2>/dev/null || true
 }
 
 # Успех, если одна из папок проектов уже включает хранилище (возможно только при
@@ -549,6 +598,18 @@ check_deny_lists() {
     done
 }
 
+# При NET_DNS=strict сервис, открытый только по адресу, перестаёт находиться по имени. Об этом
+# предупреждаем, пока NET_DNS не записан в конфиг явно: значит, выбор ещё не сделан.
+check_strict_dns_names() {
+    dns_strict_used || return 0
+    [ -n "$NET_ALLOW$NET_ALLOW6" ] && [ -z "$NET_ALLOW_NAMES" ] || return 0
+    case " $NET_KEYS_SET " in
+        *" NET_DNS "*) return 0 ;;
+    esac
+    warn "NET_ALLOW has only addresses: containers cannot look up the names of these services."
+    warn "Add the names to NET_ALLOW, or write NET_DNS=strict (keep it so) or NET_DNS=open in $CONFIG_FILE"
+}
+
 # Читает конфиг: строки КЛЮЧ=значение, пустые строки и строки с # пропускаются.
 # Файл не выполняется как скрипт (не source), поэтому код в нём не сработает.
 # На Linux конфиг необязателен.
@@ -584,6 +645,10 @@ load_config() {
                 NET_MODE="$value"
                 NET_KEYS_SET="$NET_KEYS_SET $key"
                 ;;
+            NET_DNS)
+                NET_DNS="$value"
+                NET_KEYS_SET="$NET_KEYS_SET $key"
+                ;;
             NET_DENY|NET_ALLOW)
                 # В одной строке можно перечислить несколько значений через запятую или пробел,
                 # и сама строка может повторяться.
@@ -616,6 +681,10 @@ load_config() {
         blacklist|whitelist) ;;
         *) die "NET_MODE must be blacklist or whitelist, got '$NET_MODE' in $CONFIG_FILE" ;;
     esac
+    case "$NET_DNS" in
+        strict|open) ;;
+        *) die "NET_DNS must be strict or open, got '$NET_DNS' in $CONFIG_FILE" ;;
+    esac
     case "$HOST_ACCESS" in
         none|all) ;;
         *)
@@ -641,6 +710,7 @@ load_config() {
     fi
 
     check_deny_lists
+    check_strict_dns_names
 
     while IFS= read -r value; do
         [ -n "$value" ] || continue
@@ -789,6 +859,13 @@ EOF
 # свой файл настроек и направляет на него все DNS-запросы контейнеров. Запрещённое имя не
 # резолвится. Адреса разрешённого имени dnsmasq складывает в набор ipset, открытый в
 # iptables. Без имён в списках ничего этого не включается.
+#
+# В белом списке при NET_DNS=strict (по умолчанию) всё это делает второй dnsmasq, отдельный от
+# DNS самой VM: он отвечает контейнерам только на разрешённые имена. Иначе данные можно было бы
+# вынести в самом запросе (секрет.чужой-сайт.com). DNS самой VM не меняется.
+# В отдельных сетях docker (в том числе у kind) запросы контейнеров пересылает сам docker, от
+# имени VM. Отличить их от его собственных запросов (docker pull) нельзя, поэтому на отдельный
+# сервер идут и те, и другие, а имена Docker Hub в нём разрешены.
 
 # Успех, если сеть ограничена сильнее обычного: белый список или непустой чёрный.
 net_restricted() {
@@ -800,9 +877,25 @@ dns_allow_used() {
     [ "$NET_MODE" = "whitelist" ] && [ -n "$NET_ALLOW_NAMES" ]
 }
 
-# Успех, если в списках есть имена и dnsmasq в VM нужно настраивать.
+# Успех, если контейнерам отвечает отдельный DNS-сервер, знающий только разрешённые имена.
+dns_strict_used() {
+    [ "$NET_MODE" = "whitelist" ] && [ "$NET_DNS" = "strict" ]
+}
+
+# Успех, если DNS-запросы контейнеров фильтруются.
 dns_filter_used() {
-    [ -n "$NET_DENY_NAMES" ] || dns_allow_used
+    [ -n "$NET_DENY_NAMES" ] || dns_allow_used || dns_strict_used
+}
+
+# Успех, если имя $1 запрещено: оно само или его родительский домен есть в NET_DENY.
+name_is_denied() {
+    local denied
+    for denied in $NET_DENY_NAMES; do
+        case ".$1" in
+            *".$denied") return 0 ;;
+        esac
+    done
+    return 1
 }
 
 # Печатает файл настроек dnsmasq для имён из конфига.
@@ -821,6 +914,41 @@ dns_conf() {
         echo "filter-AAAA"
         # По строке на имя: слишком длинную строку dnsmasq не читает.
         for name in $NET_ALLOW_NAMES; do
+            echo "ipset=/$name/$DNS_SET"
+        done
+    fi
+}
+
+# Печатает настройки отдельного DNS-сервера ($1 — адрес DNS самой VM; в скрипте для VM это
+# переменная). На всё, чего нет в списке, dnsmasq отвечает «нет такого имени» (address=/#/).
+# Для каждого имени он берёт самое длинное подходящее правило, поэтому запрещённый поддомен
+# разрешённого имени остаётся закрыт. Обратный случай (разрешено api.example.com, запрещено
+# example.com) правило длины решило бы в пользу разрешения, поэтому такие имена пропускаем.
+strict_dns_conf() {
+    local name
+    cat <<EOF
+port=$STRICT_DNS_PORT
+listen-address=$1
+bind-interfaces
+no-resolv
+no-hosts
+address=/check.agentcell.internal/192.0.2.53
+address=/#/
+EOF
+    for name in $VM_DOMAINS $CLAUDE_DOMAINS $DOCKER_DOMAINS; do
+        ! name_is_denied "$name" || continue
+        echo "server=/$name/$1"
+    done
+    for name in $NET_DENY_NAMES; do
+        echo "local=/$name/"
+    done
+    if dns_allow_used; then
+        # Как в dns_conf: без кэша и без ответов IPv6.
+        echo "cache-size=0"
+        echo "filter-AAAA"
+        for name in $NET_ALLOW_NAMES; do
+            ! name_is_denied "$name" || continue
+            echo "server=/$name/$1"
             echo "ipset=/$name/$DNS_SET"
         done
     fi
@@ -949,24 +1077,26 @@ if ip6tables -S DOCKER-USER >/dev/null 2>&1; then
     [ "$(ip6tables -S DOCKER-USER | sed -n 2p)" = "-A DOCKER-USER -j AGENTCELL" ]
 fi
 EOF
-    if dns_filter_used; then
+    # Сначала включается новый фильтр, потом убирается прежний: у работающих сессий и подов нет
+    # момента без запретов, а при сбое нового остаётся старый.
+    if dns_strict_used; then
+        dns_vm_script_strict_on
+        dns_vm_script_main_off
+    elif dns_filter_used; then
         dns_vm_script_on
+        dns_vm_script_strict_off
     else
-        dns_vm_script_off
+        dns_vm_script_redirect_off
+        dns_vm_script_main_off
+        dns_vm_script_strict_off
+    fi
+    if ! dns_allow_used; then
+        echo "if command -v ipset >/dev/null; then ipset destroy $DNS_SET 2>/dev/null || true; fi"
     fi
 }
 
-# Часть скрипта для VM: включить или обновить фильтр имён. dnsmasq перезапускается и набор
-# адресов очищается только при изменении файла настроек, чтобы не мешать работающим сессиям.
-dns_vm_script_on() {
-    echo 'conf="$(mktemp)"'
-    echo "cat > \"\$conf\" <<'DNSCONF'"
-    dns_conf
-    echo 'DNSCONF'
-    cat <<EOF
-target=$DNS_CONF_FILE
-set_name=$DNS_SET
-EOF
+# Часть скрипта для VM: проверка, что DNS в VM устроен так, как мы ожидаем.
+dns_vm_script_check() {
     cat <<'EOF'
 # Фильтр рассчитан на то, как устроена VM Colima: один DNS-сервер, и это dnsmasq самой VM
 # (его адрес принадлежит VM). Иначе запросы контейнеров ушли бы мимо фильтра.
@@ -976,6 +1106,115 @@ if [ "$(printf '%s\n' "$resolvers" | grep -c .)" != "1" ] \
     echo "DNS names need the dnsmasq of the Colima VM, but this VM is set up differently."
     exit 1
 fi
+EOF
+}
+
+# Часть скрипта для VM: отдельный DNS-сервер для контейнеров (NET_DNS=strict).
+dns_vm_script_strict_on() {
+    dns_vm_script_check
+    cat <<'EOF'
+# По этой службе ниже узнаются запросы, которые пересылает docker.
+docker_service=system.slice/docker.service
+if ! grep -qx "0::/$docker_service" "/proc/$(pidof -s dockerd)/cgroup"; then
+    echo "NET_DNS=strict needs Docker to run as docker.service in the VM, but it runs differently."
+    exit 1
+fi
+EOF
+    echo 'conf="$(mktemp)"'
+    # Без кавычек у DNSCONF: адрес $resolvers подставит оболочка в VM. Имена проверены
+    # функцией check_name, другого содержимого в файле нет.
+    echo 'cat > "$conf" <<DNSCONF'
+    strict_dns_conf '$resolvers'
+    echo 'DNSCONF'
+    cat <<EOF
+target=$STRICT_DNS_CONF
+unit=$STRICT_DNS_UNIT
+port=$STRICT_DNS_PORT
+set_name=$DNS_SET
+EOF
+    cat <<'EOF'
+# Служба перезапускается только при новых настройках, чтобы не мешать работающим сессиям.
+# Файл лежит в /run: после перезагрузки VM его нет, и служба создаётся заново.
+if ! cmp -s "$conf" "$target" || ! systemctl is-active --quiet "$unit"; then
+    dnsmasq --test -C "$conf"
+    systemctl stop "$unit" 2>/dev/null || true
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    install -m 644 "$conf" "$target"
+    ipset flush "$set_name" 2>/dev/null || true
+    systemd-run --quiet --unit="$unit" --property=Restart=on-failure \
+        dnsmasq --keep-in-foreground --conf-file="$target" --pid-file=
+fi
+rm -f "$conf"
+# Проверка по факту: служба отвечает, и настройки в ней наши. Обычные программы спрашивают DNS
+# только на порту 53, поэтому запрос собирает python3 (он есть в VM Colima).
+python3 -I - "$resolvers" "$port" <<'PY'
+import socket, struct, sys, time
+server = (sys.argv[1], int(sys.argv[2]))
+def ask(name):
+    labels = b"".join(bytes([len(part)]) + part.encode() for part in name.split("."))
+    query = struct.pack(">6H", 1, 0x100, 1, 0, 0, 0) + labels + b"\0" + struct.pack(">2H", 1, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1)
+        sock.sendto(query, server)
+        return sock.recv(4096)
+for attempt in range(10):
+    try:
+        known, unknown = ask("check.agentcell.internal"), ask("not-allowed.example")
+        # Последние четыре байта ответа — адрес; код 3 — «нет такого имени».
+        if known[-4:] == bytes([192, 0, 2, 53]) and unknown[3] & 15 == 3:
+            sys.exit(0)
+    except OSError:
+        pass
+    time.sleep(0.3)
+print("The DNS server for containers does not work in the VM (self-check failed).")
+sys.exit(1)
+PY
+# Все DNS-запросы контейнеров, в том числе к DNS самой VM, идут на отдельный сервер.
+{
+echo '*nat'
+echo ':AGENTCELL-DNS - [0:0]'
+for iface in docker0 br-+; do
+    for proto in udp tcp; do
+        echo "-A AGENTCELL-DNS -i $iface -p $proto --dport 53 -j DNAT --to-destination $resolvers:$port"
+    done
+done
+echo ':AGENTCELL-DNS-OUT - [0:0]'
+for proto in udp tcp; do
+    echo "-A AGENTCELL-DNS-OUT -m cgroup --path $docker_service -p $proto --dport 53 -j DNAT --to-destination $resolvers:$port"
+done
+echo 'COMMIT'
+} | iptables-restore --noflush
+iptables -t nat -C PREROUTING -j AGENTCELL-DNS 2>/dev/null || iptables -t nat -I PREROUTING 1 -j AGENTCELL-DNS
+iptables -t nat -C OUTPUT -j AGENTCELL-DNS-OUT 2>/dev/null || iptables -t nat -I OUTPUT 1 -j AGENTCELL-DNS-OUT
+EOF
+}
+
+# Часть скрипта для VM: отдельный DNS-сервер не нужен — остановить, если он остался.
+dns_vm_script_strict_off() {
+    cat <<EOF
+if iptables -t nat -S AGENTCELL-DNS-OUT >/dev/null 2>&1; then
+    iptables -t nat -F AGENTCELL-DNS-OUT
+fi
+if [ -f $STRICT_DNS_CONF ]; then
+    systemctl stop $STRICT_DNS_UNIT 2>/dev/null || true
+    rm -f $STRICT_DNS_CONF
+fi
+EOF
+}
+
+# Часть скрипта для VM: включить или обновить фильтр имён. dnsmasq перезапускается и набор
+# адресов очищается только при изменении файла настроек, чтобы не мешать работающим сессиям.
+dns_vm_script_on() {
+    dns_vm_script_check
+    echo 'conf="$(mktemp)"'
+    echo "cat > \"\$conf\" <<'DNSCONF'"
+    dns_conf
+    echo 'DNSCONF'
+    cat <<EOF
+target=$DNS_CONF_FILE
+set_name=$DNS_SET
+EOF
+    cat <<'EOF'
 # applied — копия того, с чем dnsmasq действительно перезапущен (после перезагрузки VM её нет).
 applied=/run/agentcell-dns.applied
 # Прежний файл сохраняется: если новый не заработает, он возвращается, и запреты имён у уже
@@ -1026,23 +1265,27 @@ echo 'COMMIT'
 } | iptables-restore --noflush
 iptables -t nat -C PREROUTING -j AGENTCELL-DNS 2>/dev/null || iptables -t nat -I PREROUTING 1 -j AGENTCELL-DNS
 EOF
-    if ! dns_allow_used; then
-        echo "if command -v ipset >/dev/null; then ipset destroy $DNS_SET 2>/dev/null || true; fi"
-    fi
 }
 
-# Часть скрипта для VM: имён в списках нет — убрать следы фильтра, если они остались.
-dns_vm_script_off() {
-    cat <<EOF
+# Часть скрипта для VM: запросы контейнеров больше никуда не перенаправлять.
+dns_vm_script_redirect_off() {
+    cat <<'EOF'
 if iptables -t nat -S AGENTCELL-DNS >/dev/null 2>&1; then
     iptables -t nat -F AGENTCELL-DNS
 fi
+EOF
+}
+
+# Часть скрипта для VM: убрать наши настройки из DNS самой VM, если они остались.
+dns_vm_script_main_off() {
+    cat <<EOF
 if [ -f $DNS_CONF_FILE ]; then
     rm -f $DNS_CONF_FILE /run/agentcell-dns.applied
     systemctl reset-failed dnsmasq 2>/dev/null || true
     systemctl restart dnsmasq
+elif systemctl cat dnsmasq >/dev/null 2>&1 && ! systemctl is-active --quiet dnsmasq; then
+    systemctl restart dnsmasq   # не поднялся в прошлый раз
 fi
-if command -v ipset >/dev/null; then ipset destroy $DNS_SET 2>/dev/null || true; fi
 EOF
 }
 
@@ -1074,11 +1317,8 @@ claude_connect_check() {
     net_restricted || return 0
     dkr image inspect "$IMAGE" >/dev/null 2>&1 || return 0
     # Прокси отключается так же, как в обычной сессии с ограничениями.
-    local name no_proxy_args=()
-    for name in $PROXY_VARS; do
-        no_proxy_args+=(-e "$name=")
-    done
-    dkr run --rm "${no_proxy_args[@]}" --entrypoint curl "$IMAGE" \
+    add_no_proxy_args
+    dkr run --rm "${NO_PROXY_ARGS[@]}" --entrypoint curl "$IMAGE" \
         -sS -o /dev/null -m 15 https://api.anthropic.com/ </dev/null >/dev/null 2>&1 \
         || warn "A test container could not reach https://api.anthropic.com: check your internet connection and network settings."
 }
@@ -1092,6 +1332,7 @@ net_describe() {
     fi
     if [ "$NET_MODE" = "whitelist" ]; then
         echo "  open: Claude, DNS, containers in the VM${allowed:+, and:$allowed}"
+        echo "  DNS answers (NET_DNS): $NET_DNS"
     fi
     echo "Services on your Mac reachable from containers (HOST_ACCESS): $HOST_ACCESS"
 }
@@ -1111,8 +1352,10 @@ vm_ensure_running() {
     net_apply
 }
 
+# Сессии agentcell: по образу и по домашней папке агента. Одного образа мало: после его
+# пересборки контейнеры, запущенные раньше, по имени образа уже не находятся.
 agent_sessions_running() {
-    [ -n "$(dkr ps -q --filter "ancestor=$IMAGE")" ]
+    [ -n "$(dkr ps -q --filter "ancestor=$IMAGE")" ] || [ -n "$(dkr ps -q --filter "volume=$CELL_HOME")" ]
 }
 
 # Есть ли в VM работающие контейнеры (например, кластеры плагинов): с VM они остановятся.
@@ -1360,7 +1603,12 @@ run_plugin_hooks() {
 # Список не полный: Makefile, package.json и обычный код в него не входят (docs/SECURITY.md).
 WATCHED_PATHS=".git/config .git/config.worktree .git/commondir .git/hooks .git/modules .husky .githooks
 .envrc .vscode/tasks.json .vscode/settings.json .vscode/launch.json .claude/settings.json
-.claude/settings.local.json .claude/hooks .mcp.json .pre-commit-config.yaml mise.toml .mise.toml"
+.claude/settings.local.json .claude/hooks .claude/agents .claude/commands .claude/skills .mcp.json
+.idea/runConfigurations .idea/watcherTasks.xml .run .zed/tasks.json .zed/settings.json .zed/debug.json
+.cursor/mcp.json .cursor/hooks.json .devcontainer .devcontainer.json
+.pre-commit-config.yaml lefthook.yml lefthook.yaml .lefthook.yml .lefthook.yaml lefthook-local.yml .lefthook
+mise.toml .mise.toml mise.local.toml .mise .config/mise .tool-versions
+.npmrc .yarnrc .yarnrc.yml .pnpmfile.cjs .cargo/config .cargo/config.toml .bazelrc .bundle/config"
 
 # По строке на файл: «контрольная-сумма путь». Для ссылки вместо суммы — куда она ведёт.
 watched_snapshot() {
@@ -1381,7 +1629,7 @@ watched_snapshot() {
                 if [ -L "$file" ]; then
                     echo "link:$(readlink "$file" | tr ' ' '_') $file"
                 elif [ -f "$file" ]; then
-                    echo "$(cksum < "$file" 2>/dev/null | tr ' ' ':') $file"
+                    echo "$(sha256 < "$file" 2>/dev/null) $file"
                 else
                     # Канал (FIFO) и подобное не читаем: чтение зависло бы навсегда.
                     echo "special $file"
@@ -1389,6 +1637,31 @@ watched_snapshot() {
             done || true
         )
     done | sort
+}
+
+# Предупреждает о файлах kubeconfig с готовым доступом внутри проекта: агент их видит, а такой
+# файл — это ключ к кластеру. Ищем неглубоко и только по похожим именам, чтобы не задерживать
+# запуск, поэтому найдётся не всё (docs/SECURITY.md).
+warn_kubeconfigs() {
+    local found
+    found="$(
+        cd "$CURRENT_DIR"
+        find . -maxdepth 4 \( -name node_modules -o -name .git -o -name vendor \) -prune -o \
+            -type f -size -1024k \( -name '*.yaml' -o -name '*.yml' -o -name '*.conf' \
+            -o -name '*kubeconfig*' -o -name '*.config' -o -name config \) -print0 2>/dev/null \
+            | xargs -0 grep -lE '^[[:space:]]*kind:[[:space:]]*"?Config"?[[:space:]]*$' 2>/dev/null \
+            | while IFS= read -r file; do
+                # Настоящее значение, а не заготовка вида {{ .Values.token }} или <token>.
+                if grep -qE '^[[:space:]-]*(token|client-key-data):[[:space:]]*"?[A-Za-z0-9_.:=+/-]{20,}' "$file" \
+                    || grep -qE '^[[:space:]-]*(password|client-key):[[:space:]]*"?[^[:space:]"{<$]' "$file"; then
+                    echo "${file#./}"
+                fi
+            done || true
+    )"
+    [ -n "$found" ] || return 0
+    warn "This project has kubeconfig files with credentials, and the agent can read them:"
+    printf '%s\n' "$found" | LC_ALL=C tr -d '\000-\011\013-\037\177' | sed 's/^/WARN:   /' >&2
+    warn "If they open a real cluster, move them out of the project folder."
 }
 
 # Сравнивает с состоянием до сессии ($1) и предупреждает об изменениях.
@@ -1404,14 +1677,210 @@ watched_report() {
     warn "Check them BEFORE you run git, make or your editor in this folder on your computer."
 }
 
+# --- Хранилища проектов ------------------------------------------------------------
+# У каждого проекта своя домашняя папка агента: настройки, память, сессии. Иначе агент мог бы в
+# одном проекте оставить хук или настройку, которая сработает в другом. Контейнер видит только
+# хранилище своего проекта. Общий у проектов только вход в Claude (agentcell --login).
+
+# Имя хранилища для папки $1: имя папки и начало контрольной суммы её полного пути.
+project_id() {
+    local name
+    # LC_ALL=C прямо у команды: имя не должно зависеть от языка системы (в cron он другой).
+    name="$(basename "$1" | LC_ALL=C tr -c 'A-Za-z0-9\n' '-' | cut -c1-40)"
+    echo "$name-$(printf '%s' "$1" | sha256 | cut -c1-12)"
+}
+
+# Успех, если $1 похоже на имя хранилища из project_id. Имя подставляется в путь, который
+# удаляется, поэтому «..» и «/» в нём недопустимы.
+is_project_id() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[A-Za-z0-9-]+-[0-9a-f]{12}$ ]]
+}
+
+# Успех, если вход задан для всех проектов: переменной или командой agentcell --login.
+shared_login_exists() {
+    [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ] || [ -s "$TOKEN_FILE" ]
+}
+
+# Отказывает, если какой-то из путей — ссылка. До v0.5.0 агент мог писать во всю папку
+# хранилища и подложить здесь ссылку на чужую папку.
+refuse_links() {
+    local path
+    for path in "$@"; do
+        [ ! -L "$path" ] || die "'$path' is a symbolic link, refusing to use it." \
+            "agentcell does not create links there. Remove it: rm '$path'"
+    done
+}
+
+# Находит или создаёт хранилище текущего проекта и кладёт его путь в PROJECT_STATE. Путь
+# проекта записан рядом, в файле <имя>.path: агент этот файл не видит и подделать не может.
+prepare_project_state() {
+    local id file tmp
+    id="$(project_id "$CURRENT_DIR")"
+    PROJECT_ID="$id"
+    PROJECT_STATE="$STATE_REAL/projects/$id"
+    refuse_links "$STATE_REAL/projects" "$PROJECT_STATE" "$PROJECT_STATE.path"
+    if [ ! -d "$PROJECT_STATE" ]; then
+        mkdir -p "$PROJECT_STATE"
+        chmod 700 "$STATE_REAL/projects" "$PROJECT_STATE"
+        printf '%s\n' "$CURRENT_DIR" > "$PROJECT_STATE.path"
+    fi
+    # С общим входом Claude всё равно начал бы с приветствия, где просит войти. Отметка о том,
+    # что приветствие пройдено, его пропускает.
+    file="$PROJECT_STATE/.claude.json"
+    if [ -f "$file" ] && grep -q '"hasCompletedOnboarding"[[:space:]]*:[[:space:]]*true' "$file"; then
+        return 0
+    fi
+    if ! shared_login_exists; then
+        info "This project has no Claude login yet: sign in here, or run 'agentcell --login' once for all projects."
+        return 0
+    fi
+    # Хранилище доступно агенту на запись, поэтому не пишем прямо в файл: вместо него может
+    # лежать ссылка на ваш файл. mv заменяет её саму.
+    [ ! -L "$file" ] || rm -f "$file"
+    [ ! -d "$file" ] || die "'$file' is a folder, expected a file. Remove it."
+    tmp="$(mktemp "$PROJECT_STATE/.claude.json.XXXXXX")"
+    echo '{"hasCompletedOnboarding": true}' > "$tmp"
+    mv -f "$tmp" "$file"
+}
+
+# agentcell --projects: имя хранилища и папка проекта.
+cmd_projects() {
+    local dir id path found=0
+    refuse_links "$PROJECTS_DIR"
+    for dir in "$PROJECTS_DIR"/*/; do
+        id="$(basename "$dir")"
+        [ -d "$dir" ] && is_project_id "$id" || continue
+        refuse_links "$PROJECTS_DIR/$id" "$PROJECTS_DIR/$id.path"
+        found=1
+        path="$(cat "$PROJECTS_DIR/$id.path" 2>/dev/null || true)"
+        if [ -z "$path" ]; then
+            path="(unknown folder)"
+        elif [ ! -d "$path" ]; then
+            path="$path (this folder does not exist any more)"
+        fi
+        echo "$id  $path"
+    done
+    if [ "$found" = "0" ]; then
+        echo "No projects yet. Their data will be in $PROJECTS_DIR"
+    fi
+}
+
+# Отказывает, если с хранилищем $1 работает сессия или это не удалось узнать.
+refuse_if_project_running() {
+    local running
+    if is_mac; then
+        colima list </dev/null >/dev/null 2>&1 \
+            || die "Could not ask Colima whether the VM is running. Nothing was deleted."
+        [ "$(profile_state "$VM_PROFILE")" = "Running" ] || return 0
+    fi
+    running="$(dkr ps -q --filter "label=agentcell.project=$1")" \
+        || die "Could not ask Docker whether this project is running. Nothing was deleted."
+    [ -z "$running" ] || die "A session of this project is running. Finish it and repeat the command."
+}
+
+# agentcell --project-rm <имя>: удаляет хранилище после подтверждения. Папку проекта не трогает.
+cmd_project_rm() {
+    local id="${1:-}" dir answer=""
+    is_project_id "$id" || die "Expected a project name from 'agentcell --projects', got '$id'."
+    dir="$PROJECTS_DIR/$id"
+    refuse_links "$PROJECTS_DIR" "$dir" "$dir.path"
+    [ -d "$dir" ] || die "There is no project '$id'. See: agentcell --projects"
+    refuse_if_project_running "$id"
+    [ -t 0 ] || die "No terminal to ask for confirmation."
+    echo "Will delete the agent's settings, memory and sessions of: $(cat "$dir.path" 2>/dev/null || echo "$id")"
+    echo "The project folder itself is kept."
+    read -r -p "Delete $dir? [y/N] " answer || true
+    case "$answer" in
+        y|Y|yes|YES) ;;
+        *) info "Nothing was deleted."; return 0 ;;
+    esac
+    # Пока вопрос ждал ответа, сессию могли запустить в другом окне.
+    refuse_if_project_running "$id"
+    # Папки без права записи (так хранит модули Go) иначе не удалить. По ссылкам chmod -R не ходит.
+    chmod -R u+rwX "$dir" 2>/dev/null || true
+    rm -rf "$dir"
+    rm -f "$dir.path"
+    info "Deleted the data of project '$id'"
+}
+
+# agentcell --login: токен входа по подписке на год, один на все проекты. Его выпускает команда
+# claude setup-token. Она работает в отдельном контейнере: без проекта, без хранилища, домашняя
+# папка — временная, в памяти. Токен вставляет пользователь, и он лежит вне хранилищ.
+cmd_login() {
+    local token="" args=(run --rm --init -it)
+    [ -t 0 ] && [ -t 1 ] || die "--login needs a terminal."
+    require_image
+    if [ -s "$TOKEN_FILE" ]; then
+        info "You are already signed in for all projects. A new token will replace the old one."
+    fi
+    info "Step 1: open the link that Claude shows, confirm, and paste the code from the browser here."
+    args+=(--user "$(id -u):$(id -g)" --cap-drop=ALL --security-opt no-new-privileges
+        --tmpfs "$CELL_HOME:mode=1777" -e "HOME=$CELL_HOME" -w "$CELL_HOME")
+    if is_mac && net_restricted; then
+        add_no_proxy_args
+        args+=("${NO_PROXY_ARGS[@]}")
+    fi
+    dkr "${args[@]}" "$IMAGE" setup-token || die "Claude did not issue a token. Nothing was changed."
+    info "Step 2: copy the token printed above (the whole line that starts with sk-ant-oat) and paste it below."
+    echo "      agentcell will save it. You do not need the 'export' line." >&2
+    read -rs -p "Paste the token here (it is not shown), then press Enter: " token || true
+    echo
+    # При копировании из узкого окна в токен попадают пробелы и переносы.
+    token="$(printf '%s' "$token" | tr -d '[:space:]')"
+    [[ "$token" =~ ^sk-ant-oat[A-Za-z0-9_-]{20,}$ ]] \
+        || die "This does not look like a token (sk-ant-oat...). Nothing was changed." "Try again: agentcell --login"
+    mkdir -p "$CONFIG_DIR"
+    (umask 077 && printf '%s\n' "$token" > "$TOKEN_FILE.new")
+    mv -f "$TOKEN_FILE.new" "$TOKEN_FILE"
+    info "Signed in for all projects. The token is valid for a year, then run agentcell --login again."
+}
+
+# Успех, если в проекте сделан отдельный вход командой /login. В том же файле Claude хранит и
+# входы в MCP-серверы, поэтому смотрим на содержимое, а не на то, что файл есть.
+project_has_own_login() {
+    local file="$PROJECT_STATE/.claude/.credentials.json"
+    [ -f "$file" ] && grep -q '"claudeAiOauth"' "$file"
+}
+
+# Добавляет в DOCKER_ARGS вход в Claude: API-ключ, токен из окружения или общий токен. Значения
+# передаются по имени переменной: в аргументы команды и в образ они не попадают.
+add_login_args() {
+    if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+        DOCKER_ARGS+=(-e ANTHROPIC_API_KEY)
+    elif [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -s "$TOKEN_FILE" ] && ! project_has_own_login; then
+        # Отдельный вход проекта важнее общего: с ним работают Remote Control и коннекторы
+        # claude.ai, а с токеном — нет.
+        CLAUDE_CODE_OAUTH_TOKEN="$(cat "$TOKEN_FILE")"
+        export CLAUDE_CODE_OAUTH_TOKEN
+    fi
+    if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+        DOCKER_ARGS+=(-e CLAUDE_CODE_OAUTH_TOKEN)
+    fi
+}
+
+# Кладёт в NO_PROXY_ARGS пустые переменные прокси. При сетевых ограничениях прокси из настроек
+# docker (~/.docker/config.json) обошёл бы их, а пустые переменные не дают docker его подставить.
+add_no_proxy_args() {
+    local name
+    NO_PROXY_ARGS=()
+    for name in $PROXY_VARS; do
+        NO_PROXY_ARGS+=(-e "$name=")
+    done
+}
+
+# Отказывает, если образ ещё не собран.
+require_image() {
+    dkr image inspect "$IMAGE" >/dev/null 2>&1 \
+        || die "Image '$IMAGE' not found. Run scripts/install.sh from the repository first."
+}
+
 # --- Проверки перед запуском -------------------------------------------------
 
 HOME_DIR="$(cd "$HOME" && pwd -P)"
-CURRENT_DIR="$(pwd -P)"
+CURRENT_DIR="$(real_dir .)"
 
-# Папка хранилища хранит токен входа, поэтому закрываем её от других пользователей.
 mkdir -p "$STATE_DIR"
-chmod 700 "$STATE_DIR" 2>/dev/null || true
 STATE_REAL="$(real_dir "$STATE_DIR")"
 
 if is_mac; then
@@ -1423,6 +1892,11 @@ if is_mac; then
         cmd_vm_stop
         exit 0
     fi
+
+    case "${1:-}" in
+        --projects) cmd_projects; exit 0 ;;
+        --project-rm) cmd_project_rm "${2:-}"; exit 0 ;;
+    esac
 
     load_config
 
@@ -1443,6 +1917,13 @@ if is_mac; then
             ;;
         --vm-status)
             cmd_vm_status
+            exit 0
+            ;;
+        --login)
+            vm_lock
+            vm_ensure_running
+            vm_unlock
+            cmd_login
             exit 0
             ;;
     esac
@@ -1467,12 +1948,16 @@ else
     if ! docker info >/dev/null 2>&1; then
         die "Docker is not available. Check that the daemon is running and your user is in the 'docker' group."
     fi
+    case "${1:-}" in
+        --projects) cmd_projects; exit 0 ;;
+        --project-rm) cmd_project_rm "${2:-}"; exit 0 ;;
+        --login) cmd_login; exit 0 ;;
+    esac
     # Из домашней папки или из корня агент увидел бы ваши ключи, поэтому по умолчанию отказ.
     check_wide_dir "Folder" "$CURRENT_DIR"
 fi
 
-dkr image inspect "$IMAGE" >/dev/null 2>&1 \
-    || die "Image '$IMAGE' not found. Run scripts/install.sh from the repository first."
+require_image
 
 # Главный риск идеи «виден только проект» — запуск не из той папки.
 if is_mac; then
@@ -1513,6 +1998,9 @@ fi
 if [ -d "$CURRENT_DIR/.ssh" ] || [ -d "$CURRENT_DIR/.kube" ]; then
     warn "'$CURRENT_DIR' has a .ssh or .kube folder inside: the agent will see it."
 fi
+warn_kubeconfigs
+
+prepare_project_state
 
 # --- Сборка команды docker run -----------------------------------------------
 
@@ -1537,28 +2025,27 @@ fi
 #   --user                    процесс работает от вашего пользователя, не от root
 #   --cap-drop=ALL            у процесса нет дополнительных прав Linux
 #   --security-opt ...        процесс не может получить прав больше, чем у него есть
+#   --pids-limit              не больше стольких процессов: цикл, плодящий их, не подвесит VM
+#   --oom-score-adj           при нехватке памяти система завершит агента раньше служб VM
+#   --label                   по метке --project-rm видит, что сессия проекта ещё работает
 #   -v (два раза)             контейнер видит только эти две папки вашего компьютера
 DOCKER_ARGS+=(
     --user "$(id -u):$(id -g)"
     --cap-drop=ALL
     --security-opt no-new-privileges
-    -v "$STATE_REAL:$CELL_HOME"
+    --pids-limit "$PIDS_LIMIT"
+    --oom-score-adj "$OOM_SCORE"
+    --label "agentcell.project=$PROJECT_ID"
+    -v "$PROJECT_STATE:$CELL_HOME"
     -v "$CURRENT_DIR:$CELL_WORKDIR" -w "$CELL_WORKDIR"
     -e "HOME=$CELL_HOME"
 )
 
-# API-ключ передаём по имени переменной: значение не попадает ни в аргументы
-# команды, ни в образ.
-if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
-    DOCKER_ARGS+=(-e ANTHROPIC_API_KEY)
-fi
+add_login_args
 
-# При сетевых ограничениях прокси из настроек docker (~/.docker/config.json) обошёл бы
-# их: пустые переменные не дают docker подставить его в контейнер.
 if is_mac && net_restricted; then
-    for name in $PROXY_VARS; do
-        DOCKER_ARGS+=(-e "$name=")
-    done
+    add_no_proxy_args
+    DOCKER_ARGS+=("${NO_PROXY_ARGS[@]}")
 fi
 # В белом списке открыты только адреса Claude: отключаем лишние обращения в сеть.
 if [ "$NET_MODE" = "whitelist" ]; then
