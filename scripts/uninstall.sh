@@ -86,6 +86,41 @@ profile_state() {
     { colima list </dev/null 2>/dev/null || true; } | awk -v p="$1" '$1 == p { print $2 }'
 }
 
+if [ "$PLATFORM" = "macos" ]; then
+    SESSIONS_HINT="Stop the VM, then no session can run: colima stop --profile $VM_PROFILE. Then run this script again."
+else
+    SESSIONS_HINT="Start Docker and run this script again."
+fi
+
+# Отказывает, если работают сессии agentcell или это не удалось узнать: иначе удалили бы VM вместе
+# с работающей сессией. Ищем по образу и по домашней папке агента: после пересборки образа старые
+# сессии по его имени уже не находятся. Аргументы — команда docker с нужным контекстом.
+refuse_if_sessions_running() {
+    local filter running
+    for filter in "ancestor=$IMAGE" "volume=/home/agent"; do
+        running="$("$@" ps -q --filter "$filter")" \
+            || die "Could not ask Docker about running sessions. Nothing was deleted." \
+                "$SESSIONS_HINT"
+        [ -z "$running" ] || die "agentcell sessions are running. Finish them and run this script again."
+    done
+}
+
+# Проверка сессий для текущей системы. Если VM не работает или Docker не установлен, сессий нет.
+check_sessions() {
+    local vm_list
+    if [ "$PLATFORM" = "macos" ]; then
+        command -v colima >/dev/null 2>&1 || return 0
+        # Ошибку Colima нельзя принять за «VM нет»: VM осталась бы на диске без упоминания.
+        vm_list="$(colima list </dev/null 2>/dev/null)" \
+            || die "Could not ask Colima about the agentcell VM. Nothing was deleted." \
+                "See what is wrong: colima list"
+        [ "$(awk -v p="$VM_PROFILE" '$1 == p { print $2 }' <<<"$vm_list")" = "Running" ] || return 0
+        refuse_if_sessions_running docker --context "$DOCKER_CONTEXT_NAME"
+    elif command -v docker >/dev/null 2>&1; then
+        refuse_if_sessions_running docker
+    fi
+}
+
 # Подтверждение. С --yes не спрашиваем; если ввод не с клавиатуры и нет --yes — отказ.
 confirm() {
     local answer=""
@@ -208,25 +243,19 @@ IMAGE_CONTEXTS=""
 SKIPPED_CONTEXTS=""
 STATE_OUTSIDE=""      # хранилище вне ~/.config/agentcell: не удаляем
 
+# Идёт первой: заодно убеждается, что Colima отвечает и поиску VM ниже можно верить.
+check_sessions
+
 if [ "$PLATFORM" = "macos" ]; then
     if command -v colima >/dev/null 2>&1; then
         vm_state="$(profile_state "$VM_PROFILE")"
         if [ -n "$vm_state" ]; then
             DELETE_VM=1
-            if [ "$vm_state" = "Running" ] \
-                && [ -n "$(docker --context "$DOCKER_CONTEXT_NAME" ps -q --filter "ancestor=$IMAGE" 2>/dev/null || true)" ]; then
-                die "agentcell sessions are running. Finish them and run this script again."
-            fi
         elif command -v docker >/dev/null 2>&1 && docker context inspect "$DOCKER_CONTEXT_NAME" >/dev/null 2>&1; then
             DELETE_CONTEXT=1   # профиль удалили руками, а контекст остался
         fi
     elif [ -d "$HOME/.colima/$VM_PROFILE" ]; then
         LEFTOVER_VM_DIRS="$HOME/.colima/$VM_PROFILE"
-    fi
-else
-    if command -v docker >/dev/null 2>&1 \
-        && [ -n "$(docker ps -q --filter "ancestor=$IMAGE" 2>/dev/null || true)" ]; then
-        die "agentcell sessions are running. Finish them and run this script again."
     fi
 fi
 
@@ -337,6 +366,10 @@ echo
 
 [ "$FOUND" = "1" ] || exit 0
 confirm "Delete the items listed above?" || { info "Nothing was changed."; exit 0; }
+# Пока вопрос ждал ответа, сессию могли запустить в другом окне.
+check_sessions
+HAD_TOKEN=0
+[ ! -s "$TOKEN_FILE" ] || HAD_TOKEN=1
 
 # --- Удаление ------------------------------------------------------------------------------
 
@@ -396,4 +429,8 @@ if [ "$MODE" = "keep-state" ]; then
     info "agentcell is removed, your login and project data are kept. To install again: ./scripts/install.sh"
 else
     info "agentcell is removed."
+    if [ "$HAD_TOKEN" = "1" ]; then
+        echo "      Your Claude token is deleted from this computer but stays valid until it expires."
+        echo "      To revoke it: https://claude.ai/settings/claude-code"
+    fi
 fi

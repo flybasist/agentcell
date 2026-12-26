@@ -297,8 +297,15 @@ agentcell --dangerously-skip-permissions -p "задача"   # из скрипт
 
 До v0.5.0 все проекты делили одно хранилище `~/.config/agentcell/state`. Теперь у каждого
 проекта своё, в подпапке `projects`. Старые файлы остаются на месте, но не используются, и
-прежних сессий в проектах не видно. Если они не нужны, удалите в `state` всё, кроме папки
-`projects` (там, среди прочего, может лежать старый вход).
+прежних сессий в проектах не видно. Установщик о них напоминает, но сам не удаляет: они нужны
+для возврата на прежнюю версию, и решать вам. Когда поработаете на новой версии и убедитесь,
+что они не нужны (там, среди прочего, может лежать старый вход):
+
+```bash
+agentcell --old-data-rm               # покажет список и размеры, удалит после подтверждения
+```
+
+Хранилища проектов (`projects`) и папки проектов эта команда не трогает.
 
 Сессии «пропадают» и тогда, когда вы запустили `agentcell` из подпапки, переименовали или
 перенесли папку проекта: для нового пути создаётся новое хранилище. Вернитесь в прежнюю папку
@@ -314,13 +321,15 @@ agentcell --resume                    # выбрать из списка
 agentcell --resume <номер сессии>     # конкретная сессия
 ```
 
-Возвращается переписка; файлы остаются такими, как сейчас. По умолчанию Claude Code хранит
-сессии 30 дней.
+Возвращается переписка; файлы остаются такими, как сейчас. По умолчанию Claude Code удаляет
+сессии, которыми не пользовались 30 дней (настройка `cleanupPeriodDays`). Делает он это, только
+когда запущен в этом же проекте: данные заброшенного проекта сами не исчезнут, их удаляет
+`agentcell --project-rm`.
 
 ### Как удалить данные одного проекта?
 
 ```bash
-agentcell --projects                  # имя хранилища и папка проекта
+agentcell --projects                  # имя, размер, последний запуск, папка проекта
 agentcell --project-rm <имя>          # удалит после подтверждения
 ```
 
@@ -469,6 +478,9 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts
 | `DeadlineExceeded` при сборке образа | Так падала сборка в v0.2.0–v0.2.1, пока macOS ждала ответа в окне доступа docker к связке ключей. Установщик v0.2.2 сначала скачивает базовый образ отдельно и с повторами; если ошибка всё же есть, повторите `./scripts/install.sh`. |
 | Сборка образа падает при скачивании пакетов, а в конфиге `NET_MODE=whitelist` | Так было в v0.3.0. Обновите репозиторий и повторите `./scripts/install.sh`. |
 | `agentcell is NOT updated` | Причина напечатана выше (обычно работающие сессии). Устраните и повторите `./scripts/install.sh`. |
+| `Data from versions before v0.5.0 is still in ...` | Напоминание, не ошибка: [старые данные](#где-мои-старые-сессии-и-настройки). |
+| `The previous agentcell command is still there: ...` | Раньше команда стояла в другой папке. Удалите старый файл. |
+| `uninstall.sh`: `Could not ask Colima about the agentcell VM.` или `Could not ask Docker about running sessions.` | Скрипт не смог проверить, есть ли VM и работают ли сессии, и ничего не удалил. Выполните команду из сообщения и повторите. |
 | `agentcell is NOT updated: agentcell sessions are running.` | Обновление с версии до v0.5.0: завершите все сессии и повторите. |
 | `agentcell is NOT updated: could not ask Docker about running sessions.` | Проверьте, что Docker отвечает, и повторите. |
 | `Moved .../projects to ...: an older version was installed, so the agent could change it.` | Предупреждение: при обновлении с версии до v0.5.0 папка `projects` уже была. Её создал агент, или она осталась после возврата на старую версию, при которой агент мог в неё писать. Папка сохранена как `projects.before-0.5.<время>`; переносите оттуда только то, чему доверяете. |
@@ -509,11 +521,12 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts
 | `This does not look like a token (sk-ant-oat...). Nothing was changed.` | Скопируйте токен целиком и повторите `agentcell --login`. |
 | `Expected a project name from 'agentcell --projects', got '...'` | `--project-rm` принимает имя хранилища из `agentcell --projects`, а не путь. |
 | `There is no project '...'. See: agentcell --projects` | Такого хранилища нет. |
-| `A session of this project is running. Finish it and repeat the command.` | Завершите сессию этого проекта. |
+| `An agentcell session is still using this data. Finish it and repeat the command.` | Завершите сессию этого проекта, а для `--old-data-rm` — все сессии agentcell. |
+| `There is no old data in ...` | Данных от версий до v0.5.0 нет, удалять нечего. |
 | `Could not ask Colima whether the VM is running. Nothing was deleted.` | Проверьте, что `colima list` работает, и повторите команду. |
-| `Could not ask Docker whether this project is running. Nothing was deleted.` | Проверьте, что Docker отвечает (на macOS — `agentcell --vm-status`), и повторите. |
+| `Could not ask Docker about running sessions. Nothing was deleted.` | Проверьте, что Docker отвечает (на macOS — `agentcell --vm-status`), и повторите. |
 | `'...' is a symbolic link, refusing to use it.` | agentcell не создаёт ссылок в папке хранилищ. Удалите ссылку командой из сообщения. |
-| `No terminal to ask for confirmation.` | `--project-rm` спрашивает подтверждение: запустите в терминале. |
+| `No terminal to ask for confirmation.` | `--project-rm` и `--old-data-rm` спрашивают подтверждение: запустите в терминале. |
 | `This project has kubeconfig files with credentials, and the agent can read them` | Предупреждение: [что значит](#что-значит-предупреждение-о-kubeconfig). |
 
 ### Запуск из папки

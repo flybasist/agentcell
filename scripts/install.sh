@@ -435,6 +435,21 @@ print_changes_050() {
     fi
 }
 
+# Предупреждает о данных от версий до v0.5.0 (всё в папке хранилищ, кроме projects). Сами не
+# удаляем: они нужны для возврата на прежнюю версию, и решать должен пользователь.
+warn_old_data() {
+    local size
+    [ -d "$STATE_DIR" ] || return 0
+    size="$(find "$STATE_DIR/" -mindepth 1 -maxdepth 1 ! -name projects ! -name .DS_Store \
+        -exec du -sk {} + 2>/dev/null | awk '{ sum += $1 } END { if (NR) printf "%d", sum / 1024 + 1 }' || true)"
+    [ -n "$size" ] || return 0
+    echo ""
+    warn "Data from versions before v0.5.0 is still in $STATE_DIR (about $size MB)."
+    echo "      It holds old sessions and settings, maybe also an old Claude login."
+    echo "      agentcell does not use it and does not delete it. When you no longer need it"
+    echo "      (it is needed only to go back to an older version): agentcell --old-data-rm"
+}
+
 # Настройка BLOCK_HOST_ACCESS из v0.2.x больше не действует: комментируем её, чтобы
 # agentcell не предупреждал о ней при каждом запуске. Остальные строки не меняются.
 retire_block_host_access() {
@@ -658,19 +673,28 @@ UPGRADE_FROM_010=0
 UPGRADE_FROM_OLD=0
 UPGRADE_FROM_03X_DENY=0
 UPGRADE_FROM_BEFORE_050=0
-if is_before_050_launcher "$BIN_DIR/agentcell"; then
+# Прежняя команда могла стоять в другой папке (другой BIN_DIR): берём её из записи установщика
+# или из PATH. Иначе обновление выглядело бы как первая установка.
+INSTALLED="$BIN_DIR/agentcell"
+if [ ! -f "$INSTALLED" ] && [ -f "$RECORD_FILE" ]; then
+    INSTALLED="$(manifest_get "$RECORD_FILE" LAUNCHER)"
+fi
+if [ ! -f "$INSTALLED" ]; then
+    INSTALLED="$(command -v agentcell 2>/dev/null || true)"
+fi
+if is_before_050_launcher "$INSTALLED"; then
     UPGRADE_FROM_BEFORE_050=1
 fi
-if is_before_030_launcher "$BIN_DIR/agentcell"; then
+if is_before_030_launcher "$INSTALLED"; then
     UPGRADE_FROM_OLD=1
 fi
-if [ "$PLATFORM" = "macos" ] && is_03x_with_deny "$BIN_DIR/agentcell"; then
+if [ "$PLATFORM" = "macos" ] && is_03x_with_deny "$INSTALLED"; then
     UPGRADE_FROM_03X_DENY=1
 fi
-if [ "$PLATFORM" = "macos" ] && is_v010_launcher "$BIN_DIR/agentcell"; then
+if [ "$PLATFORM" = "macos" ] && is_v010_launcher "$INSTALLED"; then
     UPGRADE_FROM_010=1
     info "Found agentcell v0.1.0: upgrading. Your config is kept."
-elif [ -f "$BIN_DIR/agentcell" ]; then
+elif [ -f "$INSTALLED" ]; then
     info "Updating agentcell. Your config and project data are kept."
 fi
 
@@ -835,12 +859,17 @@ if [ "$PLATFORM" = "macos" ] && [ "$UPGRADE_FROM_010" = "1" ]; then
     remove_old_images
 fi
 
+if [ -f "$INSTALLED" ] && [ "$INSTALLED" != "$BIN_DIR/agentcell" ]; then
+    warn "The previous agentcell command is still there: $INSTALLED"
+    echo "      Delete it so that it is not started by mistake."
+fi
+
 case ":$PATH:" in
     *":$BIN_DIR:"*)
         # Другая команда agentcell раньше в PATH (например, старая копия в другой папке)
         # перехватила бы запуск.
         found="$(command -v agentcell 2>/dev/null || true)"
-        if [ -n "$found" ] && [ "$found" != "$BIN_DIR/agentcell" ]; then
+        if [ -n "$found" ] && [ "$found" != "$BIN_DIR/agentcell" ] && [ "$found" != "$INSTALLED" ]; then
             warn "Another agentcell comes first in PATH: $found"
             echo "      Remove it, or put $BIN_DIR before its folder in PATH."
         fi
@@ -860,6 +889,7 @@ fi
 if [ "$UPGRADE_FROM_BEFORE_050" = "1" ]; then
     print_changes_050
 fi
+warn_old_data
 
 echo ""
 if [ ! -s "$CONFIG_DIR/claude-token" ]; then
