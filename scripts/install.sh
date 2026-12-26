@@ -350,10 +350,11 @@ EOF
 # все. По умолчанию strict.
 #NET_DNS=open
 
-# --- На свой риск ---------------------------------------------------------------------------
+# --- АВАРИЙНЫЙ РЕЖИМ. НЕ ВКЛЮЧАЙТЕ ДЛЯ ОБЫЧНОЙ РАБОТЫ ----------------------------------------
 
-# True разрешает домашнюю папку, / и другие «широкие» папки. Агент тогда видит ваши ключи
-# и может изменить настройки agentcell: никакие ограничения не гарантируются.
+# True разрешает домашнюю папку, / и папки с ключами и ОТКЛЮЧАЕТ ЗАЩИТУ. Агент сможет прочитать
+# ваши ключи и kubeconfig, попасть с ними в ПРОД и изменить настройки самого agentcell.
+# Сначала прочитайте раздел «Аварийный режим» в docs/SECURITY.md. После работы верните False.
 ALLOW_WIDE_DIR=False
 EOF
     } > "$CONFIG_FILE"
@@ -390,10 +391,9 @@ print_changes_030() {
         echo "      - BLOCK_HOST_ACCESS is not used any more (the installer comments it out)."
         echo "      - The kind plugin: AGENTCELL_KIND_ADMIN=1 needs ALLOW_ADMIN=True in its config."
     else
-        echo "      - AGENTCELL_ALLOW_ANY_DIR is ignored; use ALLOW_WIDE_DIR=True in $CONFIG_FILE"
+        echo "      - AGENTCELL_ALLOW_ANY_DIR is ignored: run agentcell from a project folder."
     fi
-    echo "      - Folders that contain your keys (~/.ssh, ~/.kube, ...) are refused unless"
-    echo "        ALLOW_WIDE_DIR=True is set in $CONFIG_FILE"
+    echo "      - Folders that contain your keys (~/.ssh, ~/.kube, ...) are refused."
 }
 
 # Успех, если установленная команда — agentcell v0.3.x (HOST_ACCESS уже есть, DNS-имён ещё нет),

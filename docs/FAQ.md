@@ -83,8 +83,8 @@ was set up`).
 папка с ключами из списка `.ssh`, `.kube`, `.aws`, `.gnupg`, `.docker`, `.config`, `.colima`,
 `.lima`, `Library` или содержащая их) либо (macOS) лежит вне `PROJECT_DIR`. Перейдите в папку
 проекта или допишите её в конфиг и выполните `agentcell --vm-apply`. Каждое сообщение разобрано
-в таблице [«Запуск из папки»](#запуск-из-папки). На свой риск есть `ALLOW_WIDE_DIR=True`
-([SECURITY.md](SECURITY.md#широкие-папки-на-свой-риск)).
+в таблице [«Запуск из папки»](#запуск-из-папки). Git в папке не обязателен.
+Запрет снимает только [аварийный режим](SECURITY.md#аварийный-режим): для обычной работы он не нужен.
 
 ### Какие ограничения у `PROJECT_DIR`?
 
@@ -495,7 +495,7 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts
 | `Unknown setting '...'` / `Bad line in ...` | В конфиге допустимы только перечисленные ключи, формат `КЛЮЧ=значение`, без пробелов вокруг `=` и без кавычек. |
 | `PROJECT_DIR must be an absolute path` / `PROJECT_DIR does not exist` | Укажите существующую папку полным путём (`/Users/...`). |
 | `BLOCK_HOST_ACCESS is ignored since v0.3.0` | Удалите строку из конфига (установщик обычно сам её закомментирует): теперь доступ к Маку задаёт `HOST_ACCESS`. |
-| `AGENTCELL_ALLOW_ANY_DIR is ignored since v0.3.0` | На Linux вместо неё `ALLOW_WIDE_DIR=True` в конфиге. |
+| `AGENTCELL_ALLOW_ANY_DIR is ignored since v0.3.0` | Переменная не действует. Запускайте `agentcell` из папки проекта. |
 | `AGENTCELL_STATE ... must not ...` | Хранилища видны агенту: выберите для них отдельную папку или уберите переменную. |
 | `... works only on macOS` | Команды `--vm-*` есть только на macOS: на Linux VM нет. |
 
@@ -520,7 +520,10 @@ colima ssh --profile agentcell -- grep /Users /proc/mounts
 
 | Сообщение или симптом | Что делать |
 |---|---|
-| `... is too wide: ...` | Это домашняя папка, `/` или папка с ключами. Перейдите в папку проекта; на свой риск — `ALLOW_WIDE_DIR=True` в конфиге. |
+| `... is too wide: ...` | Это домашняя папка, `/` или папка с ключами. Перейдите в папку проекта или создайте отдельную, например `~/src/my-task`. |
+| `EMERGENCY MODE: AGENTCELL DOES NOT PROTECT YOU` | В конфиге `ALLOW_WIDE_DIR=True`, и открыта домашняя папка или папка с ключами. Прочитайте [«Аварийный режим»](SECURITY.md#аварийный-режим) и выключите его. |
+| `Not confirmed. Nothing was started.` | В аварийном режиме нужно ввести `I understand` целиком. Лучше выключите режим. |
+| `Emergency mode needs a terminal to confirm it.` | В аварийном режиме нельзя запускать из cron и пайпа. |
 | `... is too wide: it overlaps '...' (agentcell's own data)` | Папка пересекается с конфигом agentcell или хранилищами, где лежат токен входа и данные всех проектов. Перейдите в папку проекта. |
 | `Folder '...' is not inside any PROJECT_DIR` | Допишите папку в конфиг и выполните `agentcell --vm-apply`. |
 | `... is inside PROJECT_DIR ..., but the path is written differently` | `cd` в папку, набрав путь так же, как в конфиге (регистр букв, без `/System/Volumes/Data`). |

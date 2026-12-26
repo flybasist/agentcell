@@ -63,7 +63,8 @@ PROJECT_DIR_COUNT=0    # их число (пустой массив в bash 3.2 
 VM_CPU=4               # процессоров у VM
 VM_MEMORY=6            # памяти у VM, ГиБ
 VM_DISK=60             # диск VM, ГиБ (можно только увеличивать)
-ALLOW_WIDE_DIR=0       # 1 (в конфиге True) — разрешить «широкие» папки: домашнюю, / и т.п.
+ALLOW_WIDE_DIR=0       # 1 (в конфиге True) — аварийный режим: разрешить домашнюю папку, / и т.п.
+EMERGENCY_DIRS=""      # «широкие» папки, которые он разрешил (заполняет check_wide_dir)
 NET_MODE=blacklist     # blacklist — открыто всё, кроме NET_DENY; whitelist — закрыто всё лишнее
 # NET_DENY (куда нельзя) и NET_ALLOW (что открыть в whitelist) раскладываются по видам,
 # каждый список — через пробел:
@@ -114,6 +115,9 @@ STRICT_DNS_CONF="/run/agentcell-dns.conf"
 # Пределы контейнера агента (объяснение — у DOCKER_ARGS).
 PIDS_LIMIT=4096
 OOM_SCORE=500
+
+# Что нужно ввести, чтобы запустить агента в аварийном режиме (emergency_confirm).
+EMERGENCY_PHRASE="I understand"
 
 # Переменные прокси, которые docker умеет сам подставлять в контейнер из ~/.docker/config.json.
 PROXY_VARS="HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy ftp_proxy no_proxy all_proxy"
@@ -291,7 +295,9 @@ mounts_overlap() {
 
 # --- Конфиг (macOS) ----------------------------------------------------------------
 
-# Отказывает, если папка слишком широкая и это не разрешено ключом ALLOW_WIDE_DIR.
+# Отказывает, если папка слишком широкая. Аварийный режим (ALLOW_WIDE_DIR=True) её пропускает,
+# но запоминает в EMERGENCY_DIRS. В тексте отказа обхода нет намеренно: он описан только в
+# документации и в конфиге, чтобы его не включали не глядя.
 # $1 — как назвать папку в сообщении, $2 — путь.
 check_wide_dir() {
     local what="$1" dir="$2" reason
@@ -299,10 +305,50 @@ check_wide_dir() {
     [ -n "$reason" ] || return 0
     if [ "$ALLOW_WIDE_DIR" != "1" ]; then
         die "$what '$dir' is too wide: $reason." \
-            "cd into a project folder, or, at your own risk, set ALLOW_WIDE_DIR=True in $CONFIG_FILE"
+            "The agent could find your keys there and reach production with them." \
+            "Use a folder that holds only your project, for example $HOME_DIR/src/my-project"
     fi
-    warn "ALLOW_WIDE_DIR=True: $what '$dir' is allowed although $reason."
-    warn "The agent can reach your keys and change agentcell itself: NOTHING is guaranteed in this mode."
+    EMERGENCY_DIRS="$EMERGENCY_DIRS  $what '$dir': $reason
+"
+}
+
+# Печатает предупреждение, если сработал аварийный режим.
+emergency_banner() {
+    [ -n "$EMERGENCY_DIRS" ] || return 0
+    cat >&2 <<EOF
+
+!!! ==================================================================== !!!
+!!!            EMERGENCY MODE: AGENTCELL DOES NOT PROTECT YOU            !!!
+!!! ==================================================================== !!!
+
+ALLOW_WIDE_DIR=True in $CONFIG_FILE opens these folders:
+$EMERGENCY_DIRS
+What can happen:
+  - your SSH keys, kubeconfig files, cloud keys and passwords can be read and sent out;
+  - with these keys a command can change or delete a PRODUCTION cluster;
+  - any file there can be changed or deleted, agentcell settings and network rules too.
+
+To turn it off: set ALLOW_WIDE_DIR=False and keep only project folders in PROJECT_DIR.
+
+EOF
+}
+
+# В аварийном режиме просит ввести фразу целиком, при каждом запуске. Enter и «y» не подходят:
+# их нажимают не читая. Без терминала спросить некого, поэтому отказ.
+emergency_confirm() {
+    local answer=""
+    [ -n "$EMERGENCY_DIRS" ] || return 0
+    emergency_banner
+    { [ -t 0 ] && [ -t 2 ]; } || die "Emergency mode needs a terminal to confirm it. Nothing was started."
+    read -r -p "To continue, type '$EMERGENCY_PHRASE': " answer || true
+    [ "$answer" = "$EMERGENCY_PHRASE" ] || die "Not confirmed. Nothing was started."
+}
+
+# Напоминание после сессии: предупреждение до неё закрывает интерфейс Claude.
+emergency_reminder() {
+    [ -n "$EMERGENCY_DIRS" ] || return 0
+    warn "This session ran in EMERGENCY MODE: the agent was not isolated from your files."
+    warn "Set ALLOW_WIDE_DIR=False in $CONFIG_FILE. What to check now: docs/SECURITY.md"
 }
 
 # Хранилище видно агенту на запись. Поэтому в нём не должно быть домашней папки и ключей,
@@ -1425,6 +1471,12 @@ cmd_vm_status() {
         echo "Config applied: no, run: agentcell --vm-apply"
     fi
     net_describe
+    if [ -n "$EMERGENCY_DIRS" ]; then
+        echo "EMERGENCY MODE: ON, agentcell does not protect you (ALLOW_WIDE_DIR=True):"
+        printf '%s' "$EMERGENCY_DIRS"
+    elif [ "$ALLOW_WIDE_DIR" = "1" ]; then
+        echo "EMERGENCY MODE: allowed by ALLOW_WIDE_DIR=True. Set it to False if you do not need it."
+    fi
     echo "Folders visible to the VM (from the config):"
     for dir in "${PROJECT_DIRS[@]}"; do
         echo "  $dir"
@@ -1910,6 +1962,7 @@ if is_mac; then
             exit 0
             ;;
         --vm-apply)
+            emergency_banner
             vm_lock
             cmd_vm_apply
             vm_unlock
@@ -1931,6 +1984,7 @@ if is_mac; then
     # Отказ из «широкой» папки — до старта VM, чтобы не ждать его зря. Эта проверка идёт и
     # раньше проверки PROJECT_DIR: иначе для домашней папки скрипт посоветовал бы добавить её.
     check_wide_dir "Folder" "$CURRENT_DIR"
+    emergency_confirm
 
     vm_lock
     vm_ensure_running
@@ -1955,6 +2009,7 @@ else
     esac
     # Из домашней папки или из корня агент увидел бы ваши ключи, поэтому по умолчанию отказ.
     check_wide_dir "Folder" "$CURRENT_DIR"
+    emergency_confirm
 fi
 
 require_image
@@ -1992,7 +2047,7 @@ if is_mac; then
     fi
 fi
 if [ -n "${AGENTCELL_ALLOW_ANY_DIR:-}" ]; then
-    warn "AGENTCELL_ALLOW_ANY_DIR is ignored since v0.3.0: use ALLOW_WIDE_DIR=True in $CONFIG_FILE"
+    warn "AGENTCELL_ALLOW_ANY_DIR is ignored since v0.3.0: run agentcell from a project folder."
 fi
 # Копию домашней папки (бэкап) не отличить от обычной, но выдают её такие папки.
 if [ -d "$CURRENT_DIR/.ssh" ] || [ -d "$CURRENT_DIR/.kube" ]; then
@@ -2083,4 +2138,5 @@ else
     trap - INT TERM HUP
 fi
 watched_report "$before"
+emergency_reminder
 exit "$status"
