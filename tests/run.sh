@@ -91,7 +91,7 @@ prepare_project_state 2>/dev/null
 check "state folder" "$STATE_DIR/projects/$id" "$PROJECT_STATE"
 check "path file" "$CURRENT_DIR" "$(cat "$PROJECT_STATE.path")"
 check "no login: welcome screen is not skipped" no "$(yes_no [ -e "$PROJECT_STATE/.claude.json" ])"
-check "--projects" "$id  $CURRENT_DIR" "$(cmd_projects)"
+check "--projects" "$id $(date +%Y-%m-%d) $CURRENT_DIR" "$(cmd_projects | awk '{ print $1, $3, $4 }')"
 
 # --- Вход --------------------------------------------------------------------------------
 
@@ -229,6 +229,84 @@ check "a plain folder is not wide" "" "$(check_wide_dir Folder "$TMP_DIR/src" 2>
 start_in_home() { (ALLOW_WIDE_DIR=1; check_wide_dir Folder "$HOME"; emergency_confirm; echo started) 2>&1; }
 check "emergency mode shows the warning" yes "$(yes_no grep -q 'EMERGENCY MODE' <<<"$(start_in_home <<<"$EMERGENCY_PHRASE")")"
 check "emergency mode needs a terminal" no "$(yes_no grep -qx started <<<"$(start_in_home <<<"$EMERGENCY_PHRASE")")"
+
+# --- Старые данные ------------------------------------------------------------------------
+
+# Удаляет старые данные; ответ на вопрос и проверка работающих сессий подменены.
+old_data_rm() { (refuse_if_running() { :; }; confirm_delete() { [ "$ANSWER" = y ]; }; cmd_old_data_rm) 2>&1; }
+
+check "no old data" yes "$(yes_no grep -q 'There is no old data' <<<"$(ANSWER=y old_data_rm)")"
+mkdir -p "$STATE_DIR/.claude" "$STATE_DIR/go/mod" "$TMP_DIR/victim"
+echo keep > "$TMP_DIR/victim/file"
+chmod 500 "$STATE_DIR/go/mod"
+ln -s "$TMP_DIR/victim" "$STATE_DIR/link"
+# Имя с переводом строки: вторая «строка» — чужая папка, она не должна удалиться.
+mkdir -p "$STATE_DIR/a"$'\n'"$TMP_DIR/victim"
+ANSWER=n old_data_rm >/dev/null || true
+check "old data: refusal keeps it" yes "$(yes_no [ -d "$STATE_DIR/.claude" ])"
+check "old data needs a terminal" no "$(yes_no eval '(refuse_if_running() { :; }; cmd_old_data_rm </dev/null)')"
+ANSWER=y old_data_rm >/dev/null
+check "old data is deleted, projects stay" projects "$(ls -A "$STATE_DIR")"
+check "project data is kept" yes "$(yes_no [ -f "$PROJECT_STATE.path" ])"
+for wide in "$HOME" "$HOME/.config/agentcell"; do
+    check "old data: AGENTCELL_STATE=$wide is refused" no "$(yes_no eval '(STATE_REAL="$wide"; ANSWER=y; old_data_rm)')"
+    check "nothing is deleted in $wide" yes "$(yes_no [ -d "$STATE_DIR/projects" ])"
+done
+check "a link in old data is not followed" keep "$(cat "$TMP_DIR/victim/file")"
+
+# --- Удаление agentcell --------------------------------------------------------------------
+# Настоящий scripts/uninstall.sh в отдельной домашней папке. Команды colima и docker подменены:
+# что они ответят, задают переменные. В PATH нет папок пользователя, чтобы скрипт не нашёл
+# установленный на компьютере agentcell.
+
+mkdir -p "$TMP_DIR/bin"
+cat > "$TMP_DIR/bin/colima" <<'EOF'
+#!/bin/sh
+echo "colima $*" >> "$FAKE_LOG"
+case "$1" in list) [ "$FAKE_COLIMA" != error ] || exit 1; echo "agentcell $FAKE_COLIMA" ;; esac
+EOF
+cat > "$TMP_DIR/bin/docker" <<'EOF'
+#!/bin/sh
+case "$*" in
+    *" ps "*|"ps "*)
+        case "$FAKE_DOCKER" in
+            error) exit 1 ;;
+            old-session) case "$*" in *volume=*) echo 0123456789ab ;; esac ;;
+        esac ;;
+esac
+EOF
+chmod +x "$TMP_DIR/bin/colima" "$TMP_DIR/bin/docker"
+
+# Запускает удаление. Аргументы: ответ colima, ответ docker, ключи скрипта.
+try_uninstall() {
+    local colima="$1" docker="$2"
+    shift 2
+    rm -rf "$TMP_DIR/uhome"
+    mkdir -p "$TMP_DIR/uhome/bin" "$TMP_DIR/uhome/.config/agentcell/state/projects"
+    cp "$ROOT_DIR/scripts/agentcell" "$TMP_DIR/uhome/bin/agentcell"
+    echo token > "$TMP_DIR/uhome/.config/agentcell/claude-token"
+    : > "$TMP_DIR/log"
+    env -u BIN_DIR HOME="$TMP_DIR/uhome" PATH="$TMP_DIR/bin:/usr/bin:/bin" FAKE_LOG="$TMP_DIR/log" \
+        FAKE_COLIMA="$colima" FAKE_DOCKER="$docker" "$ROOT_DIR/scripts/uninstall.sh" --yes "$@" 2>&1 || true
+}
+# Печатает yes, если после удаления команда и конфиг на месте, а VM не трогали.
+untouched() {
+    yes_no eval '[ -f "$TMP_DIR/uhome/bin/agentcell" ] && [ -f "$TMP_DIR/uhome/.config/agentcell/claude-token" ] \
+        && ! grep -q "colima delete" "$TMP_DIR/log"'
+}
+try_uninstall Running error >/dev/null
+check "uninstall: Docker error means refusal" yes "$(untouched)"
+try_uninstall Running old-session >/dev/null
+check "uninstall: a session of an old image is noticed" yes "$(untouched)"
+if [ "$(uname -s)" = "Darwin" ]; then
+    try_uninstall error none >/dev/null
+    check "uninstall: Colima error means refusal" yes "$(untouched)"
+fi
+out="$(try_uninstall Running none)"
+check "uninstall removes everything" no "$(yes_no eval '[ -e "$TMP_DIR/uhome/bin/agentcell" ] || [ -e "$TMP_DIR/uhome/.config/agentcell" ]')"
+check "uninstall reminds that the token is still valid" yes "$(yes_no grep -q 'stays valid' <<<"$out")"
+try_uninstall Stopped none --keep-state >/dev/null
+check "--keep-state keeps the login and projects" "claude-token state" "$(ls "$TMP_DIR/uhome/.config/agentcell" | tr '\n' ' ' | sed 's/ $//')"
 
 # --- Итог ----------------------------------------------------------------------------------
 

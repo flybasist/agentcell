@@ -12,6 +12,7 @@
 #   agentcell --login             войти в Claude один раз для всех проектов
 #   agentcell --projects          показать хранилища проектов
 #   agentcell --project-rm <имя>  удалить хранилище проекта (имя — из --projects)
+#   agentcell --old-data-rm       удалить данные, оставшиеся от версий до v0.5.0
 #
 # Только macOS — управление собственной VM Colima (профиль agentcell):
 #   agentcell --vm-status     состояние VM, папки из конфига, сессии в VM и плагины
@@ -1775,8 +1776,9 @@ prepare_project_state() {
     if [ ! -d "$PROJECT_STATE" ]; then
         mkdir -p "$PROJECT_STATE"
         chmod 700 "$STATE_REAL/projects" "$PROJECT_STATE"
-        printf '%s\n' "$CURRENT_DIR" > "$PROJECT_STATE.path"
     fi
+    # Пишем при каждом запуске: время изменения файла — дата последнего запуска для --projects.
+    printf '%s\n' "$CURRENT_DIR" > "$PROJECT_STATE.path"
     # С общим входом Claude всё равно начал бы с приветствия, где просит войти. Отметка о том,
     # что приветствие пройдено, его пропускает.
     file="$PROJECT_STATE/.claude.json"
@@ -1796,9 +1798,14 @@ prepare_project_state() {
     mv -f "$tmp" "$file"
 }
 
-# agentcell --projects: имя хранилища и папка проекта.
+# Размер файла или папки, например 24M.
+size_of() {
+    { du -sh "$1" 2>/dev/null || true; } | cut -f1 | tr -d ' '
+}
+
+# agentcell --projects: имя хранилища, его размер, дата последнего запуска и папка проекта.
 cmd_projects() {
-    local dir id path found=0
+    local dir id path last found=0
     refuse_links "$PROJECTS_DIR"
     for dir in "$PROJECTS_DIR"/*/; do
         id="$(basename "$dir")"
@@ -1811,49 +1818,98 @@ cmd_projects() {
         elif [ ! -d "$path" ]; then
             path="$path (this folder does not exist any more)"
         fi
-        echo "$id  $path"
+        last="$(date -r "$PROJECTS_DIR/$id.path" +%Y-%m-%d 2>/dev/null || echo unknown)"
+        echo "$id  $(size_of "$PROJECTS_DIR/$id")  $last  $path"
     done
     if [ "$found" = "0" ]; then
         echo "No projects yet. Their data will be in $PROJECTS_DIR"
     fi
 }
 
-# Отказывает, если с хранилищем $1 работает сессия или это не удалось узнать.
-refuse_if_project_running() {
-    local running
+# Отказывает, если работает контейнер, подходящий хотя бы под один фильтр docker ps, или если это
+# не удалось узнать.
+refuse_if_running() {
+    local filter running
     if is_mac; then
         colima list </dev/null >/dev/null 2>&1 \
             || die "Could not ask Colima whether the VM is running. Nothing was deleted."
         [ "$(profile_state "$VM_PROFILE")" = "Running" ] || return 0
     fi
-    running="$(dkr ps -q --filter "label=agentcell.project=$1")" \
-        || die "Could not ask Docker whether this project is running. Nothing was deleted."
-    [ -z "$running" ] || die "A session of this project is running. Finish it and repeat the command."
+    for filter in "$@"; do
+        running="$(dkr ps -q --filter "$filter")" \
+            || die "Could not ask Docker about running sessions. Nothing was deleted."
+        [ -z "$running" ] || die "An agentcell session is still using this data. Finish it and repeat the command."
+    done
+}
+
+# Спрашивает подтверждение удаления. Успех — только явное согласие.
+confirm_delete() {
+    local answer=""
+    [ -t 0 ] || die "No terminal to ask for confirmation."
+    read -r -p "$1 [y/N] " answer || true
+    case "$answer" in
+        y|Y|yes|YES) return 0 ;;
+    esac
+    info "Nothing was deleted."
+    return 1
+}
+
+# Удаляет папку, файл или ссылку (саму ссылку, а не то, куда она ведёт). Папки без права записи
+# (так хранит модули Go) иначе не удалить.
+delete_data() {
+    [ -L "$1" ] || chmod -R u+rwX "$1" 2>/dev/null || true
+    rm -rf "$1"
 }
 
 # agentcell --project-rm <имя>: удаляет хранилище после подтверждения. Папку проекта не трогает.
 cmd_project_rm() {
-    local id="${1:-}" dir answer=""
+    local id="${1:-}" dir
     is_project_id "$id" || die "Expected a project name from 'agentcell --projects', got '$id'."
     dir="$PROJECTS_DIR/$id"
     refuse_links "$PROJECTS_DIR" "$dir" "$dir.path"
     [ -d "$dir" ] || die "There is no project '$id'. See: agentcell --projects"
-    refuse_if_project_running "$id"
-    [ -t 0 ] || die "No terminal to ask for confirmation."
+    refuse_if_running "label=agentcell.project=$id"
     echo "Will delete the agent's settings, memory and sessions of: $(cat "$dir.path" 2>/dev/null || echo "$id")"
     echo "The project folder itself is kept."
-    read -r -p "Delete $dir? [y/N] " answer || true
-    case "$answer" in
-        y|Y|yes|YES) ;;
-        *) info "Nothing was deleted."; return 0 ;;
-    esac
+    confirm_delete "Delete $dir?" || return 0
     # Пока вопрос ждал ответа, сессию могли запустить в другом окне.
-    refuse_if_project_running "$id"
-    # Папки без права записи (так хранит модули Go) иначе не удалить. По ссылкам chmod -R не ходит.
-    chmod -R u+rwX "$dir" 2>/dev/null || true
-    rm -rf "$dir"
+    refuse_if_running "label=agentcell.project=$id"
+    delete_data "$dir"
     rm -f "$dir.path"
     info "Deleted the data of project '$id'"
+}
+
+# agentcell --old-data-rm: удаляет то, что осталось в папке хранилищ от версий до v0.5.0, то есть
+# всё, кроме projects. Эти данные больше не используются, но решает пользователь: сами мы их
+# не удаляем.
+cmd_old_data_rm() {
+    local item items=()
+    # Та же проверка, что и при запуске: если AGENTCELL_STATE по ошибке указывает на домашнюю папку
+    # или папку конфига, удалять в ней ничего нельзя.
+    check_state_dir
+    [ -r "$STATE_REAL" ] && [ -x "$STATE_REAL" ] || die "Cannot read $STATE_REAL. Nothing was deleted."
+    # Имена разделены нулевым байтом: файлы создавал агент, и в имени может быть перевод строки.
+    while IFS= read -r -d '' item; do
+        items+=("$item")
+    done < <(find "$STATE_REAL" -mindepth 1 -maxdepth 1 ! -name projects ! -name .DS_Store -print0)
+    if [ "${#items[@]}" -eq 0 ]; then
+        info "There is no old data in $STATE_REAL"
+        return 0
+    fi
+    # Старые сессии находим по образу и по домашней папке агента: метки у них ещё не было.
+    refuse_if_running "ancestor=$IMAGE" "volume=$CELL_HOME"
+    echo "Will delete the data left by versions before v0.5.0 (old sessions, settings, maybe a login):"
+    for item in "${items[@]}"; do
+        printf '  %s  %q\n' "$(size_of "$item")" "$item"
+    done
+    echo "The data of your projects ($STATE_REAL/projects) and the project folders are kept."
+    confirm_delete "Delete the items listed above? This cannot be undone." || return 0
+    # Пока вопрос ждал ответа, сессию могли запустить в другом окне.
+    refuse_if_running "ancestor=$IMAGE" "volume=$CELL_HOME"
+    for item in "${items[@]}"; do
+        delete_data "$item"
+    done
+    info "Deleted the old data"
 }
 
 # agentcell --login: токен входа по подписке на год, один на все проекты. Его выпускает команда
@@ -1948,6 +2004,7 @@ if is_mac; then
     case "${1:-}" in
         --projects) cmd_projects; exit 0 ;;
         --project-rm) cmd_project_rm "${2:-}"; exit 0 ;;
+        --old-data-rm) cmd_old_data_rm; exit 0 ;;
     esac
 
     load_config
@@ -2005,6 +2062,7 @@ else
     case "${1:-}" in
         --projects) cmd_projects; exit 0 ;;
         --project-rm) cmd_project_rm "${2:-}"; exit 0 ;;
+        --old-data-rm) cmd_old_data_rm; exit 0 ;;
         --login) cmd_login; exit 0 ;;
     esac
     # Из домашней папки или из корня агент увидел бы ваши ключи, поэтому по умолчанию отказ.
