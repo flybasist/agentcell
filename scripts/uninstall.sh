@@ -375,7 +375,7 @@ HAD_TOKEN=0
 
 if [ "$DELETE_VM" = "1" ]; then
     info "Deleting the agentcell VM..."
-    # --data (удалить и диск данных) есть в Colima 0.8+; на более старой пробуем без него.
+    # --data (удалить и диск данных) появился в Colima 0.9; на более старой пробуем без него.
     colima delete --profile "$VM_PROFILE" --data --force </dev/null >/dev/null 2>&1 \
         || colima delete --profile "$VM_PROFILE" --force </dev/null >/dev/null 2>&1 \
         || die "Failed to delete the Colima profile '$VM_PROFILE'. Try: colima delete --profile $VM_PROFILE"
